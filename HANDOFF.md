@@ -181,3 +181,36 @@ V0.5 实测验收（与线上完全一致的开关组合）：
 | **96K Prefill / Decode** | `~10 tok/s` | **`1,464 tok/s (67s)` / `77.2 tok/s`**（草稿常驻） | **~7–8×**（破 52.5 tok/s 墙） |
 | **128K Prefill / Decode** | `178 tok/s (~12 min)` / `7.98 tok/s` | **`1,359 tok/s (96.4s)` / `40.2–47.4 tok/s`**（5.1ms 换出） | **Prefill 7.6× / Decode 5–6×** |
 | **180K 稳定可用性** | 不可用 / 极慢 | **13/13 全显存 KV 稳定跑通** | 192K 真正可用 |
+
+---
+
+## 零盲区质量体检、Coding Harness 降智根因修复与 256K + CPU Vision 升级（2026-12-25）
+
+### 1. 排查“降智体感”的真实根因（Swarm 4 路 + Codex 独立审查 + S1–S6 全套实测）
+对 `build/v04_live/runtime/coder393-192k-v04.server.log`（45 条真实 Coding Harness 请求）和 `v0.2.41..HEAD` 全部改动做静态+实机排查：
+- **引擎与 `Q2_K` 草稿零正确性/降智 bug**：
+  - **S6 全量离线穷举**：`Q8_MAGIC` 16,252,928 组全集（256 × 63,488 有限 FP16 scale）**100.000000% 逐位一致**（0 ULP 差异）；`Q2_K` 全部 81 张张量（2,772,159,744 权重）**0 非有限值**（全局 rel RMSE `0.0486`）。
+  - **S1（300–136K 多长度 KLD 体检）**：`V0.6+Q4` 与 `V0.6+Q2` 全 7 档（300 / 700 / 2.4K / 4K / 35K / 104K / 136K）严格 **`mean_KLD = 0.000000`、`max|dLogit| = 0.00000`**。与官方 `0.1.93` 对比发现 `GLIMMER_SWA_SPLITS_T1=32` 会在 `T=1` Decode 上引入正常 FP16 Split-K 舍入差异（`mean_KLD ≈ 2e-3`，对无 Split FP32 参考的 `max|dLogit|` 甚至低于官方 `swa=8`）；将 `GLIMMER_SWA_SPLITS_T1` 调回官方默认 `8` 后，全部 V0.6 算子与官方 `0.1.93` 恢复 **`0.000000` KLD / `0.00000` `max|dLogit|`** 严格比特一致。
+  - **S2（多轮前缀缓存热冷对比）**：`3718` 跨 SWA 边界热冷 `fd=21` 与官方 `0.1.93`（同样 `fd=21`）行为完全一致（源于增量预填充与冷预填充的 FP8 chunk 边界不同）。
+  - **S3（102K `mid_gen` 与双次 `OFFLOAD/RELOAD` 往返）**：`RELOAD 2723` 与 `mid_gen 102350→102478` 均与无草稿参考 **100% 逐 Token 一致（`exact=True, fd=-1`）**，显存严格回落 `13.45 → 13.14 → 13.45 → 12.53 → 13.45 GiB`（**0 字节泄漏**）。
+  - **S4（N=120 种子非贪心分布检验）**：`temp=0.6+min_p+penalty_repeat=1.05` 与 `temp=1.0+top_k=64` 下，`V0.6+Q2_K` 与官方 `0.1.93+Q4_K_M` **16tok TVD = 0.0500 / 0.1380，卡方 `p = 1.000`**（统计无差别）。
+- **导致本地 Harness 体感“降智”的真正根因（非算子问题）**：
+  1. **P0（截图完全失明）**：Harness 在多轮工具返回中附带了 15 张页面截图，因线上配置未挂 `--mmproj`，`server.py:7174` 将全部图片静默替换为 `[image omitted: this server has no image encoder]`，模型只能盲猜页面状态。
+  2. **P1（后台 64-token 辅助请求冲缓存）**：Harness 并发/穿插发起的 `max_tokens=64` 辅助请求在 `reasoning_effort=xhigh` 下把 64 token 全耗在思考块内，并在 `--parallel 1` 下触发 `RELOAD` 冲掉 103.7K 主会话 KV。
+  3. **P2（潜在思考截断）**：`server.py:7822` 默认 `answer_room=true` 会在 `max_tokens=8192` 时把思考上限硬切到 `6144` token；配置中显式关闭 `"answer_room": false` 可消除该风险。
+
+### 2. 代码加固与 Codex 最终审查
+- 修复 `engine/src/glimmer/glimmer_engine.cu` 中 `k_zero_u32_n` 潜在 P2 边界（由单 warp `<<<1, 32>>>` 改为 grid-stride 循环 + `<<<1, 64>>>`，完整覆盖 `kMaxFp8MicroChunks=64`）。
+- 加固 `build/v03/quant_dflash.cpp`（校验同路径覆盖、输入/输出 I/O 完整性及权重 `std::isfinite`）。
+- Cleanroom 校验全绿：`check_no_ggml.py --sources` `0 problem(s)`；`check_no_mmq.py` `bytes CLEAN; cuobjdump (2502 device functions) CLEAN`。
+- OpenAI Codex 最终只读审查（[codex_final_review.md](build/v03/codex_final_review.md)）：引擎 8 个核心模块全部 **PASS**，部署配置全部采纳其建议（`--ctx 262144`、`--mmproj ... --vision-mode cpu`、`"answer_room": false`、`GLIMMER_SWA_SPLITS_T1="8"`）。
+
+### 3. 256K 上下文（`--ctx 262144`）与 0-VRAM CPU Vision 实测（RTX 4070 Ti SUPER 16GB）
+- **启动显存**：`--ctx 262144` + `--mmproj ...-BF16.gguf --vision-mode cpu` 启动显存精确为 **`14,445,941,323 B (13.45 GiB)`**，与 192K 无视觉版**逐字节一致（0 字节额外显存）**。
+- **224K (`229,376` tok)**：`pp = 1,133.9 tok/s (202.3s)`，13/13 全局 KV 全显存驻留，0 NaN。
+- **250K (`256,000` tok)**：`c512+mc256` 达 `pp = 1,081.8 tok/s (236.6s)`（快于 `c256` 的 `1,004.6 tok/s / 254.8s`），13/13 全局 KV 全显存驻留，无 WDDM 悬崖，0 NaN。
+- **245K 大海捞针（NIAH，245,063 tok，目标密钥 `AMBER-QUARTZ-7492` 埋于 50K 处，关闭 `--suffix 0`）**：
+  - **Prefill**：**`1,103.4 tok/s`**
+  - **无 SAM 真实纯 Decode (`T=1`)**：**`33.07 tok/s`**（比优化前 128K 的 `7.98 tok/s` 仍快 **4.14×**）
+  - **长距召回**：首句精确命中 `AMBER-QUARTZ-7492`（`PASS_NEEDLE: True`，0 NaN）。
+- **线上部署**：`build/v04_live/coder393-192k-v04.json` 已升级至 **256K 上下文 + 0-VRAM CPU Vision + 严格 0-KLD (`GLIMMER_SWA_SPLITS_T1=8`) + `"answer_room": false`**，监听 `http://127.0.0.1:8097`。

@@ -531,8 +531,10 @@ __global__ void k_zero_u32(uint32_t* __restrict__ p) {
 }
 
 __global__ void k_zero_u32_n(uint32_t* __restrict__ p, int n) {
-    const int i = static_cast<int>(threadIdx.x);
-    if (blockIdx.x == 0 && i < n) p[i] = 0u;
+    if (blockIdx.x != 0) return;
+    for (int i = static_cast<int>(threadIdx.x); i < n; i += static_cast<int>(blockDim.x)) {
+        p[i] = 0u;
+    }
 }
 
 __global__ void __launch_bounds__(256) k_fp8_amax_reduce(
@@ -4265,7 +4267,7 @@ struct GlimmerEngine::Impl {
                                         w.x_fp8_k == K);
             if (!fp8_act_ready) {
                 if (eff_mc > 0) {
-                    k_zero_u32_n<<<1, 32, 0, w.stream>>>(w.d_amax_u32, n_mc);
+                    k_zero_u32_n<<<1, 64, 0, w.stream>>>(w.d_amax_u32, n_mc);
                     for (int g = 0; g < n_mc; ++g) {
                         const int r0 = g * eff_mc;
                         const int rows_g = std::min(eff_mc, T - r0);
