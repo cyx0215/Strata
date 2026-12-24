@@ -289,12 +289,14 @@ inline uint64_t glimmer_vram_safety_reserve(uint64_t vram_bytes, bool is_uma) no
 
 struct GlimmerPlacementRequest {
     uint64_t vram_bytes[2] = {0, 0};
+    uint64_t vram_free_bytes[2] = {0, 0}; // Optional raw free VRAM from cudaMemGetInfo (for wddm_reserve_fix)
     int n_gpus = 1;
     int sm_major = 12;
     int sm_minor = 0;
     int sm_count = 170;
     bool is_uma = false;
     bool is_windows = false;
+    bool wddm_reserve_fix = false;     // Opt-in: prevent +res_b - res_b cancellation on Windows WDDM
 
     uint64_t host_ram_available_bytes = 0;
     uint64_t host_pin_ceiling_bytes = 0;
@@ -419,8 +421,24 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
     } else {
         plan.vram_safety_reserve_bytes = glimmer_vram_safety_reserve(req.vram_bytes[0], false);
         for (int d = 0; d < n_gpus; ++d) {
-            const uint64_t res = glimmer_vram_safety_reserve(req.vram_bytes[d], false);
-            plan.usable_vram_bytes[d] = (req.vram_bytes[d] > res) ? (req.vram_bytes[d] - res) : 0;
+            if (req.wddm_reserve_fix && req.is_windows && req.vram_free_bytes[d] > 0) {
+                const double gib = static_cast<double>(req.vram_bytes[d]) / static_cast<double>(kGiB);
+                // Note: planner already adds ~199 MiB overestimate in estimate_prefill_scratch_bytes(256),
+                // so total_res=1536 MiB & post_probe_res=256 MiB targets dev<=14,584 MiB (3/13 Q8_0, 0 spill, 0 CPU FFN).
+                const uint64_t total_res = (gib <= 8.5) ? (960ull * kMiB)
+                                       : (gib <= 12.5) ? (1280ull * kMiB)
+                                                       : (1536ull * kMiB);
+                const uint64_t post_probe_res = 256ull * kMiB;
+                const uint64_t cap_total = (req.vram_bytes[d] > total_res) ? (req.vram_bytes[d] - total_res) : 0ull;
+                const uint64_t cap_free = (req.vram_free_bytes[d] > post_probe_res)
+                                              ? (req.vram_free_bytes[d] - post_probe_res)
+                                              : 0ull;
+                plan.usable_vram_bytes[d] = std::min(cap_total, cap_free);
+                if (d == 0) plan.vram_safety_reserve_bytes = total_res;
+            } else {
+                const uint64_t res = glimmer_vram_safety_reserve(req.vram_bytes[d], false);
+                plan.usable_vram_bytes[d] = (req.vram_bytes[d] > res) ? (req.vram_bytes[d] - res) : 0;
+            }
         }
     }
     const uint64_t total_usable_vram = plan.usable_vram_bytes[0] + plan.usable_vram_bytes[1];

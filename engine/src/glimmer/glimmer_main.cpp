@@ -1559,7 +1559,7 @@ void print_usage() {
               << "                 [--kv-swa auto|fp16|q8_0] [--elastic 0|1] [--kv-init N]\n"
               << "                 [--parallel|--batch N] [--prefill-chunk N]\n"
               << "                 [--host-selector auto|0|1] [--cpu-ffn auto|N] [--suffix auto|0|1]\n"
-              << "                 [--draft-k 4|8|15] [--prefill-fp8 auto|0|1]\n"
+              << "                 [--draft-k 0|3|4|7|8|15] [--draft-swap-ctx N] [--prefill-fp8 auto|0|1]\n"
               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
               << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
               << "                 [--profile-ops] [--profile]\n"
@@ -1693,11 +1693,18 @@ int main(int argc, char** argv) {
                 }
             } else if (a == "--draft-k" && i + 1 < argc) {
                 const int dk = std::stoi(argv[++i]);
-                if (dk != 4 && dk != 8 && dk != 15) {
-                    std::cerr << "Invalid --draft-k value: " << dk << " (expected 4, 8, or 15)\n";
+                if (dk != 0 && dk != 3 && dk != 4 && dk != 7 && dk != 8 && dk != 15) {
+                    std::cerr << "Invalid --draft-k value: " << dk << " (expected 0, 3, 4, 7, 8, or 15)\n";
                     return 2;
                 }
                 opts.draft_offer_k = dk;
+            } else if (a == "--draft-swap-ctx" && i + 1 < argc) {
+                int sc = 0;
+                if (!parse_strict_int(argv[++i], sc) || (sc != 0 && sc < 4096)) {
+                    std::cerr << "Invalid --draft-swap-ctx value (expected 0 or >= 4096)\n";
+                    return 2;
+                }
+                opts.draft_swap_ctx = sc;
             } else if (a == "--prefill-fp8" && i + 1 < argc) {
                 const std::string v = argv[++i];
                 if (!parse_tri_mode(v, opts.prefill_fp8)) {

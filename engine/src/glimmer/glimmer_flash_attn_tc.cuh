@@ -152,7 +152,7 @@ __device__ __forceinline__ void mma_f16_acc16_m16n8k16(
 #endif // GLIMMER_FATC_SM80
 
 // Decode 16 elements of one KV row (piece in 0..7) from Q8_0 / Q4_1 / NvFp4 into 2 x uint4 (16 FP16).
-template <int KV_FMT>
+template <int KV_FMT, bool USE_LDG = false, bool USE_Q8_MAGIC = false>
 __device__ __forceinline__ void decode_kv_piece16_to_h16(
     const uint8_t* cache_ptr, int slot, int n_kv, int kvh, int piece,
     uint4& out_lo8, uint4& out_hi8) {
@@ -160,16 +160,36 @@ __device__ __forceinline__ void decode_kv_piece16_to_h16(
         const int nv = n_kv * kHeadDim;
         const int stride = kv8_stride(n_kv);
         const uint8_t* cell = cache_ptr + static_cast<size_t>(slot) * static_cast<size_t>(stride);
-        const uint4 raw = __ldcs(reinterpret_cast<const uint4*>(cell + kvh * kHeadDim) + piece);
-        const float sc = __half2float(__ldg(reinterpret_cast<const __half*>(cell + nv) + kvh * 4 + (piece >> 1)));
+        const uint4 raw = USE_LDG
+            ? __ldg(reinterpret_cast<const uint4*>(cell + kvh * kHeadDim) + piece)
+            : __ldcs(reinterpret_cast<const uint4*>(cell + kvh * kHeadDim) + piece);
         const uint32_t u[4] = {raw.x, raw.y, raw.z, raw.w};
         uint32_t w[8];
+        if constexpr (USE_Q8_MAGIC) {
+            const __half sc_h = __ldg(reinterpret_cast<const __half*>(cell + nv) + kvh * 4 + (piece >> 1));
+            const __half2 h_sc = __half2half2(sc_h);
+            constexpr uint32_t kMagic1024 = 0x64006400u;
+            constexpr uint32_t kBias1152  = 0x64806480u;
+            const __half2 h_bias = *reinterpret_cast<const __half2*>(&kBias1152);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            w[2 * i + 0] = pack_h2(static_cast<float>(static_cast<int8_t>(u[i] & 0xFFu)) * sc,
-                                   static_cast<float>(static_cast<int8_t>((u[i] >> 8) & 0xFFu)) * sc);
-            w[2 * i + 1] = pack_h2(static_cast<float>(static_cast<int8_t>((u[i] >> 16) & 0xFFu)) * sc,
-                                   static_cast<float>(static_cast<int8_t>((u[i] >> 24) & 0xFFu)) * sc);
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t ux = u[i] ^ 0x80808080u;
+                const uint32_t p01 = __byte_perm(ux, kMagic1024, 0x5150u);
+                const uint32_t p23 = __byte_perm(ux, kMagic1024, 0x5352u);
+                const __half2 f01 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p01), h_bias), h_sc);
+                const __half2 f23 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p23), h_bias), h_sc);
+                w[2 * i + 0] = *reinterpret_cast<const uint32_t*>(&f01);
+                w[2 * i + 1] = *reinterpret_cast<const uint32_t*>(&f23);
+            }
+        } else {
+            const float sc = __half2float(__ldg(reinterpret_cast<const __half*>(cell + nv) + kvh * 4 + (piece >> 1)));
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                w[2 * i + 0] = pack_h2(static_cast<float>(static_cast<int8_t>(u[i] & 0xFFu)) * sc,
+                                       static_cast<float>(static_cast<int8_t>((u[i] >> 8) & 0xFFu)) * sc);
+                w[2 * i + 1] = pack_h2(static_cast<float>(static_cast<int8_t>((u[i] >> 16) & 0xFFu)) * sc,
+                                       static_cast<float>(static_cast<int8_t>((u[i] >> 24) & 0xFFu)) * sc);
+            }
         }
         out_lo8 = make_uint4(w[0], w[1], w[2], w[3]);
         out_hi8 = make_uint4(w[4], w[5], w[6], w[7]);
@@ -950,7 +970,7 @@ struct alignas(16) SplitTcSmem {
     __half v[2][kSplitTile][kSplitLd];
 };
 
-template <int KV_FMT>
+template <int KV_FMT, int kThreads = 128, bool USE_LDG = false, bool USE_Q8_MAGIC = false>
 __device__ __forceinline__ void split_load_kv_tile(
     __half (&sk)[kSplitTile][kSplitLd], __half (&sv)[kSplitTile][kSplitLd],
     const void* cache_k, const void* cache_v,
@@ -960,18 +980,22 @@ __device__ __forceinline__ void split_load_kv_tile(
         const __half* ck = static_cast<const __half*>(cache_k);
         const __half* cv = static_cast<const __half*>(cache_v);
         const int piece = tid & 15; // 16 pieces of 8 halves (16B) per 128-dim row
-        const int j0 = tid >> 4;    // 0..7
+        const int j0 = tid >> 4;
+        constexpr int kRowStep = (kThreads >= 512) ? 32 : ((kThreads >= 256) ? 16 : 8);
+        constexpr int kReps = kSplitTile / kRowStep;
 #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const int j = j0 + p * 8;
-            if (tile_lo + j < sp_end) {
-                const int slot = sw_slot_fast(min_p0 + tile_lo + j, kv_cap, kv_mask);
-                const size_t off = (static_cast<size_t>(slot) * n_kv + kvh) * kHeadDim + piece * 8;
-                cp16_async(&sk[j][piece * 8], ck + off);
-                cp16_async(&sv[j][piece * 8], cv + off);
-            } else {
-                *reinterpret_cast<uint4*>(&sk[j][piece * 8]) = make_uint4(0u, 0u, 0u, 0u);
-                *reinterpret_cast<uint4*>(&sv[j][piece * 8]) = make_uint4(0u, 0u, 0u, 0u);
+        for (int p = 0; p < kReps; ++p) {
+            const int j = j0 + p * kRowStep;
+            if (j < kSplitTile) {
+                if (tile_lo + j < sp_end) {
+                    const int slot = sw_slot_fast(min_p0 + tile_lo + j, kv_cap, kv_mask);
+                    const size_t off = (static_cast<size_t>(slot) * n_kv + kvh) * kHeadDim + piece * 8;
+                    cp16_async(&sk[j][piece * 8], ck + off);
+                    cp16_async(&sv[j][piece * 8], cv + off);
+                } else {
+                    *reinterpret_cast<uint4*>(&sk[j][piece * 8]) = make_uint4(0u, 0u, 0u, 0u);
+                    *reinterpret_cast<uint4*>(&sv[j][piece * 8]) = make_uint4(0u, 0u, 0u, 0u);
+                }
             }
         }
         cp_commit();
@@ -985,27 +1009,31 @@ __device__ __forceinline__ void split_load_kv_tile(
         const uint8_t* ck = static_cast<const uint8_t*>(cache_k);
         const uint8_t* cv = static_cast<const uint8_t*>(cache_v);
         const int piece = tid & 7; // 8 pieces of 16 elems per 128-dim row
-        const int j0 = tid >> 3;   // 0..15
+        const int j0 = tid >> 3;
+        constexpr int kRowStep = (kThreads >= 256) ? 32 : 16;
+        constexpr int kReps = kSplitTile / kRowStep;
 #pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            const int j = j0 + p * 16;
-            uint4 klo = make_uint4(0u, 0u, 0u, 0u), khi = make_uint4(0u, 0u, 0u, 0u);
-            uint4 vlo = make_uint4(0u, 0u, 0u, 0u), vhi = make_uint4(0u, 0u, 0u, 0u);
-            if (tile_lo + j < sp_end) {
-                const int slot = sw_slot_fast(min_p0 + tile_lo + j, kv_cap, kv_mask);
-                decode_kv_piece16_to_h16<KV_FMT>(ck, slot, n_kv, kvh, piece, klo, khi);
-                decode_kv_piece16_to_h16<KV_FMT>(cv, slot, n_kv, kvh, piece, vlo, vhi);
+        for (int p = 0; p < kReps; ++p) {
+            const int j = j0 + p * kRowStep;
+            if (j < kSplitTile) {
+                uint4 klo = make_uint4(0u, 0u, 0u, 0u), khi = make_uint4(0u, 0u, 0u, 0u);
+                uint4 vlo = make_uint4(0u, 0u, 0u, 0u), vhi = make_uint4(0u, 0u, 0u, 0u);
+                if (tile_lo + j < sp_end) {
+                    const int slot = sw_slot_fast(min_p0 + tile_lo + j, kv_cap, kv_mask);
+                    decode_kv_piece16_to_h16<KV_FMT, USE_LDG, USE_Q8_MAGIC>(ck, slot, n_kv, kvh, piece, klo, khi);
+                    decode_kv_piece16_to_h16<KV_FMT, USE_LDG, USE_Q8_MAGIC>(cv, slot, n_kv, kvh, piece, vlo, vhi);
+                }
+                *reinterpret_cast<uint4*>(&sk[j][piece * 16 + 0]) = klo;
+                *reinterpret_cast<uint4*>(&sk[j][piece * 16 + 8]) = khi;
+                *reinterpret_cast<uint4*>(&sv[j][piece * 16 + 0]) = vlo;
+                *reinterpret_cast<uint4*>(&sv[j][piece * 16 + 8]) = vhi;
             }
-            *reinterpret_cast<uint4*>(&sk[j][piece * 16 + 0]) = klo;
-            *reinterpret_cast<uint4*>(&sk[j][piece * 16 + 8]) = khi;
-            *reinterpret_cast<uint4*>(&sv[j][piece * 16 + 0]) = vlo;
-            *reinterpret_cast<uint4*>(&sv[j][piece * 16 + 8]) = vhi;
         }
     }
 }
 
-template <int KV_FMT, int kRowTile>
-__global__ void __launch_bounds__(128, 2) k_gqa16_splitk_tc(
+template <int KV_FMT, int kRowTile, bool USE_LDG = false, bool USE_Q8_MAGIC = false>
+__global__ void __launch_bounds__((kRowTile > 4 ? kRowTile * 32 : 128), (kRowTile >= 16 ? 1 : 2)) k_gqa16_splitk_tc(
     const float* __restrict__ q,
     const void* __restrict__ cache_k,
     const void* __restrict__ cache_v,
@@ -1016,6 +1044,7 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_splitk_tc(
     int T, int n_head, int n_kv, int sw_win, int kv_cap,
     bool causal, float scale, int num_splits, int split_stride) {
 #if GLIMMER_FATC_SM80
+    constexpr int kThreads = (kRowTile > 4) ? (kRowTile * 32) : 128;
     __shared__ SplitTcSmem sm;
 
     const int sp_stride = (split_stride > 0) ? split_stride : num_splits;
@@ -1086,16 +1115,16 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_splitk_tc(
     for (int n = 0; n < 16; ++n) { acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f; }
 
     int buf = 0;
-    split_load_kv_tile<KV_FMT>(sm.k[0], sm.v[0], cache_k, cache_v,
-                               n_kv, kvh, min_p0, sp_start, sp_end, kv_cap, kv_mask, tid);
+    split_load_kv_tile<KV_FMT, kThreads, USE_LDG, USE_Q8_MAGIC>(sm.k[0], sm.v[0], cache_k, cache_v,
+                                                                n_kv, kvh, min_p0, sp_start, sp_end, kv_cap, kv_mask, tid);
 
     for (int tile = sp_start; tile < sp_end; tile += kSplitTile) {
         if constexpr (KV_FMT == kKvFp16) cp_wait0();
         __syncthreads();
         const int nxt = buf ^ 1;
         if (tile + kSplitTile < sp_end) {
-            split_load_kv_tile<KV_FMT>(sm.k[nxt], sm.v[nxt], cache_k, cache_v,
-                                       n_kv, kvh, min_p0, tile + kSplitTile, sp_end, kv_cap, kv_mask, tid);
+            split_load_kv_tile<KV_FMT, kThreads, USE_LDG, USE_Q8_MAGIC>(sm.k[nxt], sm.v[nxt], cache_k, cache_v,
+                                                                        n_kv, kvh, min_p0, tile + kSplitTile, sp_end, kv_cap, kv_mask, tid);
         }
 
         if (compute) {
@@ -1960,7 +1989,8 @@ inline bool launch_gqa16_splitk_tc(
     const int* d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, bool causal, float scale,
     int num_splits, int sm_major, cudaStream_t stream,
-    int split_stride = 0) {
+    int split_stride = 0, int max_row_tile = 4,
+    bool use_ldg = false, bool use_q8_magic = false) {
     if (sm_major < 8 || !q || !cache_k || !cache_v || !part_o || !part_m || !part_l || !d_pos) return false;
     if (T <= 0 || head_dim != detail::kHeadDim || n_kv <= 0 || n_head != n_kv * 16) return false;
     if (num_splits <= 0 || num_splits > 96 || !supports_kv_fmt(kv_fmt)) return false;
@@ -1971,14 +2001,22 @@ inline bool launch_gqa16_splitk_tc(
 
     const int eff_stride = (split_stride > 0) ? split_stride : num_splits;
 
-#define GLIMMER_FATC_SPLIT16_LAUNCH(FMT, RT) \
-    detail::k_gqa16_splitk_tc<FMT, RT><<<dim3(static_cast<unsigned>(n_kv), static_cast<unsigned>((T + (RT) - 1) / (RT)), static_cast<unsigned>(num_splits)), 128, 0, stream>>>( \
+#define GLIMMER_FATC_SPLIT16_LAUNCH_OPT(FMT, RT, LDG, MAG) \
+    detail::k_gqa16_splitk_tc<FMT, RT, LDG, MAG><<<dim3(static_cast<unsigned>(n_kv), static_cast<unsigned>((T + (RT) - 1) / (RT)), static_cast<unsigned>(num_splits)), ((RT) > 4 ? (RT) * 32 : 128), 0, stream>>>( \
         q, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, sw_win, kv_cap, causal, scale, num_splits, eff_stride)
+#define GLIMMER_FATC_SPLIT16_LAUNCH(FMT, RT) GLIMMER_FATC_SPLIT16_LAUNCH_OPT(FMT, RT, false, false)
+#define GLIMMER_FATC_SPLIT16_LAUNCH_Q8(RT) \
+    do { \
+        if (use_ldg && use_q8_magic)       GLIMMER_FATC_SPLIT16_LAUNCH_OPT(kKvQ8_0, RT, true, true); \
+        else if (use_ldg)                  GLIMMER_FATC_SPLIT16_LAUNCH_OPT(kKvQ8_0, RT, true, false); \
+        else if (use_q8_magic)             GLIMMER_FATC_SPLIT16_LAUNCH_OPT(kKvQ8_0, RT, false, true); \
+        else                               GLIMMER_FATC_SPLIT16_LAUNCH_OPT(kKvQ8_0, RT, false, false); \
+    } while (0)
 
     if (T == 1) {
         switch (kv_fmt) {
             case kKvFp16:  GLIMMER_FATC_SPLIT16_LAUNCH(kKvFp16, 1);  break;
-            case kKvQ8_0:  GLIMMER_FATC_SPLIT16_LAUNCH(kKvQ8_0, 1);  break;
+            case kKvQ8_0:  GLIMMER_FATC_SPLIT16_LAUNCH_Q8(1);        break;
             case kKvQ4_1:  GLIMMER_FATC_SPLIT16_LAUNCH(kKvQ4_1, 1);  break;
             case kKvNvFp4: GLIMMER_FATC_SPLIT16_LAUNCH(kKvNvFp4, 1); break;
             default: return false;
@@ -1986,21 +2024,39 @@ inline bool launch_gqa16_splitk_tc(
     } else if (T <= 3) {
         switch (kv_fmt) {
             case kKvFp16:  GLIMMER_FATC_SPLIT16_LAUNCH(kKvFp16, 2);  break;
-            case kKvQ8_0:  GLIMMER_FATC_SPLIT16_LAUNCH(kKvQ8_0, 2);  break;
+            case kKvQ8_0:  GLIMMER_FATC_SPLIT16_LAUNCH_Q8(2);        break;
             case kKvQ4_1:  GLIMMER_FATC_SPLIT16_LAUNCH(kKvQ4_1, 2);  break;
             case kKvNvFp4: GLIMMER_FATC_SPLIT16_LAUNCH(kKvNvFp4, 2); break;
+            default: return false;
+        }
+    } else if (max_row_tile >= 16 && T >= 9) {
+        switch (kv_fmt) {
+            case kKvFp16:  GLIMMER_FATC_SPLIT16_LAUNCH(kKvFp16, 16);  break;
+            case kKvQ8_0:  GLIMMER_FATC_SPLIT16_LAUNCH_Q8(16);        break;
+            case kKvQ4_1:  GLIMMER_FATC_SPLIT16_LAUNCH(kKvQ4_1, 16);  break;
+            case kKvNvFp4: GLIMMER_FATC_SPLIT16_LAUNCH(kKvNvFp4, 16); break;
+            default: return false;
+        }
+    } else if (max_row_tile >= 8 && T >= 5) {
+        switch (kv_fmt) {
+            case kKvFp16:  GLIMMER_FATC_SPLIT16_LAUNCH(kKvFp16, 8);  break;
+            case kKvQ8_0:  GLIMMER_FATC_SPLIT16_LAUNCH_Q8(8);        break;
+            case kKvQ4_1:  GLIMMER_FATC_SPLIT16_LAUNCH(kKvQ4_1, 8);  break;
+            case kKvNvFp4: GLIMMER_FATC_SPLIT16_LAUNCH(kKvNvFp4, 8); break;
             default: return false;
         }
     } else {
         switch (kv_fmt) {
             case kKvFp16:  GLIMMER_FATC_SPLIT16_LAUNCH(kKvFp16, 4);  break;
-            case kKvQ8_0:  GLIMMER_FATC_SPLIT16_LAUNCH(kKvQ8_0, 4);  break;
+            case kKvQ8_0:  GLIMMER_FATC_SPLIT16_LAUNCH_Q8(4);        break;
             case kKvQ4_1:  GLIMMER_FATC_SPLIT16_LAUNCH(kKvQ4_1, 4);  break;
             case kKvNvFp4: GLIMMER_FATC_SPLIT16_LAUNCH(kKvNvFp4, 4); break;
             default: return false;
         }
     }
+#undef GLIMMER_FATC_SPLIT16_LAUNCH_Q8
 #undef GLIMMER_FATC_SPLIT16_LAUNCH
+#undef GLIMMER_FATC_SPLIT16_LAUNCH_OPT
     return cudaGetLastError() == cudaSuccess;
 }
 

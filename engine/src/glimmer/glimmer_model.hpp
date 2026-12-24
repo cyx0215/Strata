@@ -138,6 +138,7 @@ struct HostEmbedding {
 
 struct GlimmerLoadOptions {
     bool host_selector = false;     // keep DFlash-2 pred/succ tables in pinned host RAM
+    bool draft_swappable = false;   // pack DFlash-2 GPU weights in one swappable slab + pinned host mirror
     int cpu_ffn_groups[52] = {};    // per-layer FFN intermediate groups (x256) kept on CPU before upload
 };
 
@@ -195,6 +196,18 @@ public:
     uint16_t* h_sel_succ = nullptr; // pinned BF16 [vocab_size, selector_rank] when selector_on_host
     size_t h_sel_pred_bytes = 0;
     size_t h_sel_succ_bytes = 0;
+    struct DraftSlabReloc {
+        void** void_slot = nullptr;
+        float** float_slot = nullptr;
+        size_t offset = 0;
+    };
+    // Optional swappable DFlash-2 GPU slab + pinned host mirror (Option M1, 0 impact when inactive)
+    bool draft_swappable = false;
+    bool draft_gpu_loaded = true;
+    uint8_t* h_draft_slab = nullptr;
+    void* d_draft_slab = nullptr;
+    size_t draft_slab_bytes = 0;
+    std::vector<DraftSlabReloc> draft_slab_relocs; // strict-aliasing-safe relocations into df_* matrices/vecs
     std::vector<DFlashLayerWeights> df_layers;
 
     int num_gpus = 1;
@@ -210,6 +223,16 @@ public:
         allocs_dev1_.clear();
         if (h_sel_pred) { cudaFreeHost(h_sel_pred); h_sel_pred = nullptr; }
         if (h_sel_succ) { cudaFreeHost(h_sel_succ); h_sel_succ = nullptr; }
+        if (d_draft_slab) {
+            cudaSetDevice(draft_device);
+            cudaFree(d_draft_slab);
+            d_draft_slab = nullptr;
+        }
+        if (h_draft_slab) { cudaFreeHost(h_draft_slab); h_draft_slab = nullptr; }
+        draft_slab_bytes = 0;
+        draft_slab_relocs.clear();
+        draft_swappable = false;
+        draft_gpu_loaded = false;
         h_sel_pred_bytes = 0;
         h_sel_succ_bytes = 0;
         selector_on_host = false;
@@ -772,7 +795,7 @@ public:
                 output_weight_draft = output_weight;
                 output_weight_draft.owns_mem = false;
             }
-            load_draft(draft_gguf, chosen_draft_dev, opts.host_selector);
+            load_draft(draft_gguf, chosen_draft_dev, opts.host_selector, opts.draft_swappable);
         }
     }
 
@@ -810,7 +833,41 @@ public:
         return (free0 >= draft_bytes + lm_bytes + kWsBytes + kSafety) ? 0 : tail_dev;
     }
 
-    void load_draft(const std::string& path, int dev, bool host_selector = false) {
+    void offload_draft_weights() {
+        if (!draft_swappable || !d_draft_slab) return;
+        GLIMMER_CUDA_CHECK(cudaSetDevice(draft_device));
+        GLIMMER_CUDA_CHECK(cudaFree(d_draft_slab));
+        d_draft_slab = nullptr;
+        if (vram_bytes[draft_device] >= draft_slab_bytes) vram_bytes[draft_device] -= draft_slab_bytes;
+        else vram_bytes[draft_device] = 0;
+        for (const auto& r : draft_slab_relocs) {
+            if (r.void_slot)  *r.void_slot  = nullptr;
+            if (r.float_slot) *r.float_slot = nullptr;
+        }
+        draft_gpu_loaded = false;
+    }
+
+    void reload_draft_weights(cudaStream_t stream) {
+        if (!draft_swappable || d_draft_slab || !h_draft_slab || !draft_slab_bytes) {
+            throw std::runtime_error("Invalid draft slab state for reload");
+        }
+        GLIMMER_CUDA_CHECK(cudaSetDevice(draft_device));
+        // Own and account immediately so the caller can unwind even a failed H2D.
+        void* d_buf = nullptr;
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_buf, draft_slab_bytes));
+        d_draft_slab = d_buf;
+        vram_bytes[draft_device] += draft_slab_bytes;
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_buf, h_draft_slab, draft_slab_bytes, cudaMemcpyHostToDevice, stream));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+        for (const auto& r : draft_slab_relocs) {
+            uint8_t* addr = static_cast<uint8_t*>(d_buf) + r.offset;
+            if (r.void_slot)  *r.void_slot  = static_cast<void*>(addr);
+            if (r.float_slot) *r.float_slot = reinterpret_cast<float*>(addr);
+        }
+        draft_gpu_loaded = true;
+    }
+
+    void load_draft(const std::string& path, int dev, bool host_selector = false, bool swappable = false) {
         auto dm = GgufReader::open(path);
         const std::string arch = dm.get_str("general.architecture");
         if (arch != "dflash") {
@@ -844,39 +901,151 @@ public:
         draft_device = dev;
         selector_on_host = host_selector;
         const int n_taps = static_cast<int>(df_cfg.target_layers.size());
-        df_fc          = load_mat(dm, "fc.weight", dev, n_taps * df_cfg.n_embd, df_cfg.n_embd);
-        df_hidden_norm = load_vec(dm, "enc.output_norm.weight", dev);
-        df_output_norm = load_vec(dm, "output_norm.weight", dev);
-        df_sel_hidden  = load_mat(dm, "selector_hidden.weight", dev, df_cfg.n_embd, df_cfg.selector_rank);
-        df_sel_pred    = load_selector_bf16(dm, "selector_predecessor.weight", dev,
-                                            df_cfg.selector_rank, cfg.vocab_size,
-                                            host_selector, &h_sel_pred, &h_sel_pred_bytes);
-        df_sel_succ    = load_selector_bf16(dm, "selector_successor.weight", dev,
-                                            df_cfg.selector_rank, cfg.vocab_size,
-                                            host_selector, &h_sel_succ, &h_sel_succ_bytes);
-
         const int dq_dim = df_cfg.n_head * df_cfg.head_dim;
         const int dkv_dim = df_cfg.n_kv * df_cfg.head_dim;
         df_layers.resize(static_cast<size_t>(df_cfg.n_layers));
+
+        if (!swappable) {
+            df_fc          = load_mat(dm, "fc.weight", dev, n_taps * df_cfg.n_embd, df_cfg.n_embd);
+            df_hidden_norm = load_vec(dm, "enc.output_norm.weight", dev);
+            df_output_norm = load_vec(dm, "output_norm.weight", dev);
+            df_sel_hidden  = load_mat(dm, "selector_hidden.weight", dev, df_cfg.n_embd, df_cfg.selector_rank);
+            df_sel_pred    = load_selector_bf16(dm, "selector_predecessor.weight", dev,
+                                                df_cfg.selector_rank, cfg.vocab_size,
+                                                host_selector, &h_sel_pred, &h_sel_pred_bytes);
+            df_sel_succ    = load_selector_bf16(dm, "selector_successor.weight", dev,
+                                                df_cfg.selector_rank, cfg.vocab_size,
+                                                host_selector, &h_sel_succ, &h_sel_succ_bytes);
+            for (int l = 0; l < df_cfg.n_layers; ++l) {
+                auto& dl = df_layers[l];
+                const std::string p = "blk." + std::to_string(l) + ".";
+                dl.attn_norm      = load_vec(dm, p + "attn_norm.weight", dev);
+                dl.ffn_norm       = load_vec(dm, p + "ffn_norm.weight", dev);
+                dl.q_norm         = load_vec(dm, p + "attn_q_norm.weight", dev);
+                dl.k_norm         = load_vec(dm, p + "attn_k_norm.weight", dev);
+                dl.wq             = load_mat(dm, p + "attn_q.weight", dev, df_cfg.n_embd, dq_dim);
+                dl.wk             = load_mat(dm, p + "attn_k.weight", dev, df_cfg.n_embd, dkv_dim);
+                dl.wv             = load_mat(dm, p + "attn_v.weight", dev, df_cfg.n_embd, dkv_dim);
+                dl.wo             = load_mat(dm, p + "attn_output.weight", dev, dq_dim, df_cfg.n_embd);
+                dl.wffn_gate      = load_mat(dm, p + "ffn_gate.weight", dev, df_cfg.n_embd, df_cfg.n_ff);
+                dl.wffn_up        = load_mat(dm, p + "ffn_up.weight", dev, df_cfg.n_embd, df_cfg.n_ff);
+                dl.wffn_down      = load_mat(dm, p + "ffn_down.weight", dev, df_cfg.n_ff, df_cfg.n_embd);
+                dl.attn_conv_base = load_vec(dm, p + "attn_conv_base", dev);
+                dl.attn_conv_proj = load_mat(dm, p + "attn_conv_proj.weight", dev, df_cfg.n_embd, 1664);
+                dl.ffn_conv_base  = load_vec(dm, p + "ffn_conv_base", dev);
+                dl.ffn_conv_proj  = load_mat(dm, p + "ffn_conv_proj.weight", dev, df_cfg.n_embd, 1664);
+            }
+            draft_swappable = false;
+            draft_gpu_loaded = true;
+            return;
+        }
+
+        // Swappable Option M1 path: stage all immutable DFlash-2 GPU weights into one 256B-aligned
+        // contiguous pinned host slab + one GPU slab so offload is a single cudaFree (0 D2H copy)
+        // and reload is a single cudaMemcpyAsync (~79 ms on PCIe Gen4).
+        draft_swappable = true;
+        draft_slab_relocs.clear();
+        struct SlabItem {
+            std::vector<uint8_t> bytes;
+            size_t offset = 0;
+            void** void_slot = nullptr;
+            float** float_slot = nullptr;
+        };
+        std::vector<SlabItem> items;
+        items.reserve(128u);
+        size_t total_off = 0;
+        auto align256 = [](size_t x) -> size_t { return (x + 255u) & ~size_t{255u}; };
+
+        auto stage_mat_dm = [&](const std::string& name, GpuMatrix& out, int exp_in, int exp_out) {
+            std::vector<uint8_t> raw;
+            const GgufTensorInfo* ti = nullptr;
+            read_gguf_tensor_bytes(dm, name, raw, &ti);
+            if (ti->dims.size() < 2) throw std::runtime_error("Expected 2D matrix: " + name);
+            const int n_in = static_cast<int>(ti->dims[0]);
+            const int n_out = static_cast<int>(ti->dims[1]);
+            if ((exp_in && n_in != exp_in) || (exp_out && n_out != exp_out)) {
+                throw std::runtime_error("Unexpected shape for " + name);
+            }
+            if (!is_supported_weight_qtype(ti->qtype)) {
+                throw std::runtime_error("Unsupported GGUF tensor type for " + name);
+            }
+            out = GpuMatrix{};
+            out.qtype = ti->qtype;
+            out.n_in = n_in;
+            out.n_out = n_out;
+            out.bytes = raw.size();
+            out.device = dev;
+            out.owns_mem = false; // Owned by d_draft_slab
+            if (ti->qtype == 40) out.nvfp4_scale = probe_nvfp4_scale(dm, name);
+            const size_t off = align256(total_off);
+            total_off = off + raw.size();
+            items.push_back(SlabItem{std::move(raw), off, &out.d_ptr, nullptr});
+        };
+        auto stage_vec_dm = [&](const std::string& name, GpuVec& out) {
+            std::vector<uint8_t> raw;
+            const GgufTensorInfo* ti = nullptr;
+            read_gguf_tensor_bytes(dm, name, raw, &ti);
+            int64_t count = 1;
+            for (uint64_t d : ti->dims) count *= static_cast<int64_t>(d);
+            std::vector<float> f32(static_cast<size_t>(count));
+            convert_to_f32(static_cast<uint32_t>(ti->qtype), raw.data(), f32.data(), count);
+            std::vector<uint8_t> fbytes(f32.size() * sizeof(float));
+            std::memcpy(fbytes.data(), f32.data(), fbytes.size());
+            out = GpuVec{};
+            out.len = static_cast<int>(count);
+            out.device = dev;
+            const size_t off = align256(total_off);
+            total_off = off + fbytes.size();
+            items.push_back(SlabItem{std::move(fbytes), off, nullptr, &out.d_ptr});
+        };
+
+        stage_mat_dm("fc.weight", df_fc, n_taps * df_cfg.n_embd, df_cfg.n_embd);
+        stage_vec_dm("enc.output_norm.weight", df_hidden_norm);
+        stage_vec_dm("output_norm.weight", df_output_norm);
+        stage_mat_dm("selector_hidden.weight", df_sel_hidden, df_cfg.n_embd, df_cfg.selector_rank);
+        df_sel_pred = load_selector_bf16(dm, "selector_predecessor.weight", dev,
+                                         df_cfg.selector_rank, cfg.vocab_size,
+                                         host_selector, &h_sel_pred, &h_sel_pred_bytes);
+        df_sel_succ = load_selector_bf16(dm, "selector_successor.weight", dev,
+                                         df_cfg.selector_rank, cfg.vocab_size,
+                                         host_selector, &h_sel_succ, &h_sel_succ_bytes);
         for (int l = 0; l < df_cfg.n_layers; ++l) {
             auto& dl = df_layers[l];
             const std::string p = "blk." + std::to_string(l) + ".";
-            dl.attn_norm      = load_vec(dm, p + "attn_norm.weight", dev);
-            dl.ffn_norm       = load_vec(dm, p + "ffn_norm.weight", dev);
-            dl.q_norm         = load_vec(dm, p + "attn_q_norm.weight", dev);
-            dl.k_norm         = load_vec(dm, p + "attn_k_norm.weight", dev);
-            dl.wq             = load_mat(dm, p + "attn_q.weight", dev, df_cfg.n_embd, dq_dim);
-            dl.wk             = load_mat(dm, p + "attn_k.weight", dev, df_cfg.n_embd, dkv_dim);
-            dl.wv             = load_mat(dm, p + "attn_v.weight", dev, df_cfg.n_embd, dkv_dim);
-            dl.wo             = load_mat(dm, p + "attn_output.weight", dev, dq_dim, df_cfg.n_embd);
-            dl.wffn_gate      = load_mat(dm, p + "ffn_gate.weight", dev, df_cfg.n_embd, df_cfg.n_ff);
-            dl.wffn_up        = load_mat(dm, p + "ffn_up.weight", dev, df_cfg.n_embd, df_cfg.n_ff);
-            dl.wffn_down      = load_mat(dm, p + "ffn_down.weight", dev, df_cfg.n_ff, df_cfg.n_embd);
-            dl.attn_conv_base = load_vec(dm, p + "attn_conv_base", dev);
-            dl.attn_conv_proj = load_mat(dm, p + "attn_conv_proj.weight", dev, df_cfg.n_embd, 1664);
-            dl.ffn_conv_base  = load_vec(dm, p + "ffn_conv_base", dev);
-            dl.ffn_conv_proj  = load_mat(dm, p + "ffn_conv_proj.weight", dev, df_cfg.n_embd, 1664);
+            stage_vec_dm(p + "attn_norm.weight", dl.attn_norm);
+            stage_vec_dm(p + "ffn_norm.weight", dl.ffn_norm);
+            stage_vec_dm(p + "attn_q_norm.weight", dl.q_norm);
+            stage_vec_dm(p + "attn_k_norm.weight", dl.k_norm);
+            stage_mat_dm(p + "attn_q.weight", dl.wq, df_cfg.n_embd, dq_dim);
+            stage_mat_dm(p + "attn_k.weight", dl.wk, df_cfg.n_embd, dkv_dim);
+            stage_mat_dm(p + "attn_v.weight", dl.wv, df_cfg.n_embd, dkv_dim);
+            stage_mat_dm(p + "attn_output.weight", dl.wo, dq_dim, df_cfg.n_embd);
+            stage_mat_dm(p + "ffn_gate.weight", dl.wffn_gate, df_cfg.n_embd, df_cfg.n_ff);
+            stage_mat_dm(p + "ffn_up.weight", dl.wffn_up, df_cfg.n_embd, df_cfg.n_ff);
+            stage_mat_dm(p + "ffn_down.weight", dl.wffn_down, df_cfg.n_ff, df_cfg.n_embd);
+            stage_vec_dm(p + "attn_conv_base", dl.attn_conv_base);
+            stage_mat_dm(p + "attn_conv_proj.weight", dl.attn_conv_proj, df_cfg.n_embd, 1664);
+            stage_vec_dm(p + "ffn_conv_base", dl.ffn_conv_base);
+            stage_mat_dm(p + "ffn_conv_proj.weight", dl.ffn_conv_proj, df_cfg.n_embd, 1664);
         }
+
+        draft_slab_bytes = align256(total_off);
+        GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+        GLIMMER_CUDA_CHECK(cudaHostAlloc(&h_draft_slab, draft_slab_bytes, cudaHostAllocDefault));
+        for (const auto& it : items) {
+            std::memcpy(h_draft_slab + it.offset, it.bytes.data(), it.bytes.size());
+            draft_slab_relocs.push_back(DraftSlabReloc{it.void_slot, it.float_slot, it.offset});
+        }
+        items.clear();
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_draft_slab, draft_slab_bytes));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(d_draft_slab, h_draft_slab, draft_slab_bytes, cudaMemcpyHostToDevice));
+        vram_bytes[dev] += draft_slab_bytes;
+        for (const auto& r : draft_slab_relocs) {
+            uint8_t* addr = static_cast<uint8_t*>(d_draft_slab) + r.offset;
+            if (r.void_slot)  *r.void_slot  = static_cast<void*>(addr);
+            if (r.float_slot) *r.float_slot = reinterpret_cast<float*>(addr);
+        }
+        draft_gpu_loaded = true;
     }
 
     void dequant_embeddings_to_f32(const int32_t* ids, int count, float* dst_host, bool rms_norm = true) const {

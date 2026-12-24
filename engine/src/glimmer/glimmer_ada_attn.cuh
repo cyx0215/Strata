@@ -127,7 +127,7 @@ __device__ __forceinline__ void decode_i8x4_to_2xh2(
 }
 
 // Vectorized 16-element KV row piece decoder (piece in 0..7) -> 2 x uint4 (16 FP16).
-template <int KV_FMT>
+template <int KV_FMT, bool USE_LDG = false>
 __device__ __forceinline__ void decode_kv_piece16_ada(
     const uint8_t* cache_ptr, size_t phys_tok, int n_kv, int kvh, int piece,
     uint4& out_lo8, uint4& out_hi8) {
@@ -135,7 +135,9 @@ __device__ __forceinline__ void decode_kv_piece16_ada(
         const int nv = n_kv * kHeadDim;
         const int stride = kv8_stride(n_kv);
         const uint8_t* cell = cache_ptr + phys_tok * static_cast<size_t>(stride);
-        const uint4 raw = __ldcs(reinterpret_cast<const uint4*>(cell + kvh * kHeadDim) + piece);
+        const uint4 raw = USE_LDG
+            ? __ldg(reinterpret_cast<const uint4*>(cell + kvh * kHeadDim) + piece)
+            : __ldcs(reinterpret_cast<const uint4*>(cell + kvh * kHeadDim) + piece);
         const __half sc = __ldg(reinterpret_cast<const __half*>(cell + nv) + kvh * 4 + (piece >> 1));
         const __half2 h_sc = __half2half2(sc);
         decode_i8x4_to_2xh2(raw.x, h_sc, out_lo8.x, out_lo8.y);
@@ -240,7 +242,7 @@ __device__ __forceinline__ void mma_f16_acc16_m16n8k16(
 //    kvh=0 launch in consecutive CTA IDs -> 16x L2 K/V hit rate in Ada's 72 MB L2!),
 //    Block: 128 (4 warps x 16 Q tokens = BM=64), BN=32 (SWA) or BN=64 (Global).
 // ============================================================================
-template <int KV_FMT, int BN>
+template <int KV_FMT, int BN, bool USE_LDG = false>
 __global__ void __launch_bounds__(128, (BN == 64 ? 2 : 3)) k_ada_attn_prompt_sm89(
     const float* __restrict__ q_in,
     const void* __restrict__ cache_k,
@@ -353,7 +355,7 @@ __global__ void __launch_bounds__(128, (BN == 64 ? 2 : 3)) k_ada_attn_prompt_sm8
             uint4 hi8 = make_uint4(0u, 0u, 0u, 0u);
             if (ki < n_k) {
                 const size_t slot = static_cast<size_t>(sw_slot_fast(kt + ki, kv_cap, kv_mask));
-                decode_kv_piece16_ada<KV_FMT>(g_ptr, slot, n_kv, kvh, piece, lo8, hi8);
+                decode_kv_piece16_ada<KV_FMT, USE_LDG>(g_ptr, slot, n_kv, kvh, piece, lo8, hi8);
             }
             *reinterpret_cast<uint4*>(&s_dst[ki][swiz(ki, 2 * piece)]) = lo8;
             *reinterpret_cast<uint4*>(&s_dst[ki][swiz(ki, 2 * piece + 1)]) = hi8;
@@ -933,7 +935,8 @@ __global__ void __launch_bounds__(128, 2) k_ada_gqa16_paged_batched_decode_tc(
 inline bool launch_ada_attn_prompt_sm89(
     int kv_fmt, const float* q, const void* cache_k, const void* cache_v,
     float* out, const int* d_pos, int T, int n_head, int n_kv, int head_dim,
-    int sw_win, int kv_cap, float scale, int sm_major, int sm_minor, cudaStream_t stream) {
+    int sw_win, int kv_cap, float scale, int sm_major, int sm_minor, cudaStream_t stream,
+    bool use_ldg = false) {
     if (!available(sm_major, sm_minor) || !supports_kv_fmt(kv_fmt)) return false;
     if (head_dim != detail::kHeadDim || n_head != 32 || n_kv != 2 || T <= 16) return false;
     const dim3 grid(static_cast<unsigned>(n_head), static_cast<unsigned>((T + 63) / 64));
@@ -946,10 +949,17 @@ inline bool launch_ada_attn_prompt_sm89(
                 q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale);
             break;
         case kKvQ8_0:
-            if (use_bn64) detail::k_ada_attn_prompt_sm89<kKvQ8_0, 64><<<grid, 128, 0, stream>>>(
-                q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale);
-            else          detail::k_ada_attn_prompt_sm89<kKvQ8_0, 32><<<grid, 128, 0, stream>>>(
-                q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale);
+            if (use_bn64) {
+                if (use_ldg) detail::k_ada_attn_prompt_sm89<kKvQ8_0, 64, true><<<grid, 128, 0, stream>>>(
+                    q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale);
+                else         detail::k_ada_attn_prompt_sm89<kKvQ8_0, 64, false><<<grid, 128, 0, stream>>>(
+                    q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale);
+            } else {
+                if (use_ldg) detail::k_ada_attn_prompt_sm89<kKvQ8_0, 32, true><<<grid, 128, 0, stream>>>(
+                    q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale);
+                else         detail::k_ada_attn_prompt_sm89<kKvQ8_0, 32, false><<<grid, 128, 0, stream>>>(
+                    q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale);
+            }
             break;
         case kKvQ4_1:
             if (use_bn64) detail::k_ada_attn_prompt_sm89<kKvQ4_1, 64><<<grid, 128, 0, stream>>>(
