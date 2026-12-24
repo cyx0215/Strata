@@ -530,6 +530,11 @@ __global__ void k_zero_u32(uint32_t* __restrict__ p) {
     if (threadIdx.x == 0 && blockIdx.x == 0) *p = 0u;
 }
 
+__global__ void k_zero_u32_n(uint32_t* __restrict__ p, int n) {
+    const int i = static_cast<int>(threadIdx.x);
+    if (blockIdx.x == 0 && i < n) p[i] = 0u;
+}
+
 __global__ void __launch_bounds__(256) k_fp8_amax_reduce(
     const float* __restrict__ x, int64_t n, uint32_t* __restrict__ d_amax_u32) {
     const int tid = static_cast<int>(threadIdx.x);
@@ -1042,6 +1047,7 @@ struct DeviceWorkspace {
     static constexpr size_t kTileDeqPanelBytes = 16ull * 1024ull * 1024ull; // baseline 16 MiB x 2 = 32 MiB
     static constexpr size_t kLtWsBytes = 8ull * 1024ull * 1024ull;
     static constexpr int kMaxKvSplits = 64;
+    static constexpr int kMaxFp8MicroChunks = 64;
 
     int dev = 0;
     int sm_major = 0;
@@ -1093,6 +1099,9 @@ struct DeviceWorkspace {
     __half* x_f16 = nullptr;
     bool q8_1_valid = false;
     ActBufFormat x_f16_fmt = ActBufFormat::Invalid;
+    int x_fp8_microchunk = 0;
+    int x_fp8_rows = 0;
+    int x_fp8_k = 0;
     bool nvfp4_act_has_dyn_scale = false;
 
     // Hybrid CPU+GPU FFN overlapped execution resources (allocated only if any layer on this device is split)
@@ -1471,6 +1480,9 @@ struct GlimmerEngine::Impl {
     bool wide_splitk = false;    // Opt-in via GLIMMER_WIDE_SPLITK=1 (extends Split-K to T<=64 verify)
     bool use_kv_ldg = false;     // Opt-in via GLIMMER_KV_LDG=1 (__ldg instead of __ldcs for Q8_0 KV loads)
     bool use_q8_magic = false;   // Opt-in via GLIMMER_Q8_MAGIC=1 (FP16-magic Q8_0 dequant in Split-K)
+    int swa_splits_t1 = 8;       // Opt-in via GLIMMER_SWA_SPLITS_T1=1..64 (default 8; T=1 SWA split count)
+    bool use_fast_split_reduce = false; // Opt-in via GLIMMER_FAST_SPLIT_REDUCE=1 (warp-parallel expf in split reduce, 0-ULP)
+    int fp8_microchunk = 0;      // Opt-in via GLIMMER_FP8_MICROCHUNK=256 (per-microchunk Ada FP8 scale + weight panel reuse)
     int tc16_bm_mode = 0;
     bool prof_ops = false;
     bool prof_rounds = false;
@@ -1940,6 +1952,19 @@ struct GlimmerEngine::Impl {
         }
         if (const char* e = std::getenv("GLIMMER_Q8_MAGIC"); e && *e) {
             use_q8_magic = (std::atoi(e) != 0);
+        }
+        if (const char* e = std::getenv("GLIMMER_SWA_SPLITS_T1"); e && *e) {
+            swa_splits_t1 = std::clamp(std::atoi(e), 1, DeviceWorkspace::kMaxKvSplits);
+        }
+        if (const char* e = std::getenv("GLIMMER_FAST_SPLIT_REDUCE"); e && *e) {
+            use_fast_split_reduce = (std::atoi(e) != 0);
+        }
+        if (const char* e = std::getenv("GLIMMER_FP8_MICROCHUNK"); e && *e) {
+            const int v = std::atoi(e);
+            if (v >= 64 && (v & 15) == 0) fp8_microchunk = v;
+        }
+        if (max_ctx > static_cast<int>(SuffixDrafter::kDefaultMaxTokens)) {
+            suffix.set_max_tokens(static_cast<size_t>(max_ctx));
         }
 
         // 1. Probe CUDA devices & Host RAM for whole-PC placement planning.
@@ -2544,8 +2569,8 @@ struct GlimmerEngine::Impl {
                     w.mxfp8_act_sf = w.alloc<uint8_t>(sf_bytes);
                 }
             }
-            w.d_amax_u32   = w.alloc<uint32_t>(1);
-            w.d_act_scale  = w.alloc<float>(1);
+            w.d_amax_u32   = w.alloc<uint32_t>(DeviceWorkspace::kMaxFp8MicroChunks);
+            w.d_act_scale  = w.alloc<float>(DeviceWorkspace::kMaxFp8MicroChunks);
             if (d == 0) {
                 w.d_tok_ids = w.alloc<int32_t>(static_cast<size_t>(std::max(kMaxChunk, kMaxSoloVerify)));
             }
@@ -4228,17 +4253,43 @@ struct GlimmerEngine::Impl {
                 }
             }
             auto* a_fp8 = reinterpret_cast<__nv_fp8_e4m3*>(w.x_f16);
-            if (w.x_f16_fmt != ActBufFormat::Fp8) {
-                const int64_t total_x = static_cast<int64_t>(T) * static_cast<int64_t>(K);
-                const unsigned red_blks = static_cast<unsigned>(std::min<int64_t>(256, (total_x + 255) / 256));
-                k_zero_u32<<<1, 1, 0, w.stream>>>(w.d_amax_u32);
-                k_fp8_amax_reduce<<<red_blks, 256, 0, w.stream>>>(x_f32, total_x, w.d_amax_u32);
-                k_f32_to_fp8_scaled<<<static_cast<unsigned>((total_x + 255) / 256), 256, 0, w.stream>>>(
-                    x_f32, a_fp8, total_x, w.d_amax_u32, w.d_act_scale);
+            const bool is_ada = ada_sm89::is_ada_sm89(w.sm_major, w.sm_minor);
+            const int eff_mc = (is_ada && fp8_microchunk >= 64 && T > fp8_microchunk &&
+                                ((T + fp8_microchunk - 1) / fp8_microchunk) <= DeviceWorkspace::kMaxFp8MicroChunks)
+                                   ? fp8_microchunk
+                                   : 0;
+            const int n_mc = (eff_mc > 0) ? ((T + eff_mc - 1) / eff_mc) : 1;
+            const bool fp8_act_ready = (w.x_f16_fmt == ActBufFormat::Fp8 &&
+                                        w.x_fp8_microchunk == eff_mc &&
+                                        w.x_fp8_rows == T &&
+                                        w.x_fp8_k == K);
+            if (!fp8_act_ready) {
+                if (eff_mc > 0) {
+                    k_zero_u32_n<<<1, 32, 0, w.stream>>>(w.d_amax_u32, n_mc);
+                    for (int g = 0; g < n_mc; ++g) {
+                        const int r0 = g * eff_mc;
+                        const int rows_g = std::min(eff_mc, T - r0);
+                        const int64_t n_elems_g = static_cast<int64_t>(rows_g) * static_cast<int64_t>(K);
+                        const unsigned red_blks = static_cast<unsigned>(std::min<int64_t>(256, (n_elems_g + 255) / 256));
+                        const size_t x_off = static_cast<size_t>(r0) * static_cast<size_t>(K);
+                        k_fp8_amax_reduce<<<red_blks, 256, 0, w.stream>>>(x_f32 + x_off, n_elems_g, w.d_amax_u32 + g);
+                        k_f32_to_fp8_scaled<<<static_cast<unsigned>((n_elems_g + 255) / 256), 256, 0, w.stream>>>(
+                            x_f32 + x_off, a_fp8 + x_off, n_elems_g, w.d_amax_u32 + g, w.d_act_scale + g);
+                    }
+                } else {
+                    const int64_t total_x = static_cast<int64_t>(T) * static_cast<int64_t>(K);
+                    const unsigned red_blks = static_cast<unsigned>(std::min<int64_t>(256, (total_x + 255) / 256));
+                    k_zero_u32<<<1, 1, 0, w.stream>>>(w.d_amax_u32);
+                    k_fp8_amax_reduce<<<red_blks, 256, 0, w.stream>>>(x_f32, total_x, w.d_amax_u32);
+                    k_f32_to_fp8_scaled<<<static_cast<unsigned>((total_x + 255) / 256), 256, 0, w.stream>>>(
+                        x_f32, a_fp8, total_x, w.d_amax_u32, w.d_act_scale);
+                }
                 w.x_f16_fmt = ActBufFormat::Fp8;
+                w.x_fp8_microchunk = eff_mc;
+                w.x_fp8_rows = T;
+                w.x_fp8_k = K;
                 w.q8_1_valid = false;
             }
-            const bool is_ada = ada_sm89::is_ada_sm89(w.sm_major, w.sm_minor);
             const size_t fp8_panel_bytes = is_ada ? w.tile_deq_panel_bytes : DeviceWorkspace::kTileDeqPanelBytes;
             int max_tile_rows = static_cast<int>(fp8_panel_bytes / static_cast<size_t>(K));
             if (max_tile_rows >= 64) max_tile_rows &= ~63;
@@ -4255,10 +4306,30 @@ struct GlimmerEngine::Impl {
                         const int tile_n = std::min(max_tile_rows, N - row0);
                         uint8_t* panel = w.tile_deq_buf + static_cast<size_t>(ti & 1) * fp8_panel_bytes;
                         if (!glimmer_dequant_tile_fp8_e4m3(qt, mat.d_ptr, panel, nullptr,
-                                                           row0, tile_n, K, kWeightFp8Scale, w.stream) ||
-                            !w.fp8_ada_cache.run(w.lt, w.lt_ws, DeviceWorkspace::kLtWsBytes,
-                                                 reinterpret_cast<const __nv_fp8_e4m3*>(panel),
-                                                 a_fp8, w.d_act_scale, y_f32 + row0, T, tile_n, K, N, alpha, w.stream)) {
+                                                           row0, tile_n, K, kWeightFp8Scale, w.stream)) {
+                            fp8_ok = false;
+                            scale_fused = false;
+                            break;
+                        }
+                        if (eff_mc > 0) {
+                            for (int g = 0; g < n_mc; ++g) {
+                                const int r0 = g * eff_mc;
+                                const int rows_g = std::min(eff_mc, T - r0);
+                                if (!w.fp8_ada_cache.run(w.lt, w.lt_ws, DeviceWorkspace::kLtWsBytes,
+                                                         reinterpret_cast<const __nv_fp8_e4m3*>(panel),
+                                                         a_fp8 + static_cast<size_t>(r0) * static_cast<size_t>(K),
+                                                         w.d_act_scale + g,
+                                                         y_f32 + static_cast<size_t>(r0) * static_cast<size_t>(N) + row0,
+                                                         rows_g, tile_n, K, N, alpha, w.stream)) {
+                                    fp8_ok = false;
+                                    scale_fused = false;
+                                    break;
+                                }
+                            }
+                            if (!fp8_ok) break;
+                        } else if (!w.fp8_ada_cache.run(w.lt, w.lt_ws, DeviceWorkspace::kLtWsBytes,
+                                                        reinterpret_cast<const __nv_fp8_e4m3*>(panel),
+                                                        a_fp8, w.d_act_scale, y_f32 + row0, T, tile_n, K, N, alpha, w.stream)) {
                             fp8_ok = false;
                             scale_fused = false;
                             break;
@@ -4283,9 +4354,19 @@ struct GlimmerEngine::Impl {
                 }
                 if (fp8_ok) {
                     if (!scale_fused) {
-                        const int64_t total_y = static_cast<int64_t>(T) * static_cast<int64_t>(N);
-                        k_scale_f32_dev<<<static_cast<unsigned>((total_y + 255) / 256), 256, 0, w.stream>>>(
-                            y_f32, total_y, w.d_act_scale);
+                        if (eff_mc > 0) {
+                            for (int g = 0; g < n_mc; ++g) {
+                                const int r0 = g * eff_mc;
+                                const int rows_g = std::min(eff_mc, T - r0);
+                                const int64_t total_yg = static_cast<int64_t>(rows_g) * static_cast<int64_t>(N);
+                                k_scale_f32_dev<<<static_cast<unsigned>((total_yg + 255) / 256), 256, 0, w.stream>>>(
+                                    y_f32 + static_cast<size_t>(r0) * static_cast<size_t>(N), total_yg, w.d_act_scale + g);
+                            }
+                        } else {
+                            const int64_t total_y = static_cast<int64_t>(T) * static_cast<int64_t>(N);
+                            k_scale_f32_dev<<<static_cast<unsigned>((total_y + 255) / 256), 256, 0, w.stream>>>(
+                                y_f32, total_y, w.d_act_scale);
+                        }
                     }
                     return;
                 }
@@ -5354,7 +5435,7 @@ struct GlimmerEngine::Impl {
                                          ? 85
                                          : kv_splits_t1;
         const int raw_splits = (T == 1)
-                                   ? ((sw_win > 0 && sw_win <= 2048) ? std::min(kv_splits_t1, 8) : bw_big_t1_splits)
+                                   ? ((sw_win > 0 && sw_win <= 2048) ? std::min(kv_splits_t1, swa_splits_t1) : bw_big_t1_splits)
                                    : ((sw_win > 0 && sw_win <= 2048) ? std::min(kv_splits_t16, 8) : kv_splits_t16);
         const int splits = (T > kMaxDraft)
                                ? std::max(1, std::min(raw_splits, (kMaxDraft * DeviceWorkspace::kMaxKvSplits) / T))
@@ -5420,7 +5501,8 @@ struct GlimmerEngine::Impl {
                 } else {
                     kernels::launch_gqa_split_reduce(
                         w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
-                        T, cfg.n_head, cfg.head_dim, splits, splits, w.stream);
+                        T, cfg.n_head, cfg.head_dim, splits, splits, w.stream,
+                        nullptr, nullptr, nullptr, use_fast_split_reduce);
                 }
                 return;
             }
@@ -5465,7 +5547,8 @@ struct GlimmerEngine::Impl {
                     }
                     kernels::launch_gqa_split_reduce(
                         w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
-                        T, cfg.n_head, cfg.head_dim, splits, splits, w.stream);
+                        T, cfg.n_head, cfg.head_dim, splits, splits, w.stream,
+                        nullptr, nullptr, nullptr, use_fast_split_reduce);
                 } else {
                     kernels::k_gqa_attention_q8_w<<<dim3(static_cast<unsigned>(cfg.n_head), static_cast<unsigned>(T)), 256, 0, w.stream>>>(
                         w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
@@ -5602,7 +5685,8 @@ struct GlimmerEngine::Impl {
                     }
                     kernels::launch_gqa_split_reduce(
                         w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
-                        T, cfg.n_head, cfg.head_dim, splits, splits, w.stream);
+                        T, cfg.n_head, cfg.head_dim, splits, splits, w.stream,
+                        nullptr, nullptr, nullptr, use_fast_split_reduce);
                 } else {
                     kernels::k_gqa_attention_q4_1_w<<<dim3(static_cast<unsigned>(cfg.n_head), static_cast<unsigned>(T)), 256, 0, w.stream>>>(
                         w.q, ck, cv, w.attn_out, w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale);
@@ -5628,7 +5712,8 @@ struct GlimmerEngine::Impl {
                     }
                     kernels::launch_gqa_split_reduce(
                         w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
-                        T, cfg.n_head, cfg.head_dim, splits, splits, w.stream);
+                        T, cfg.n_head, cfg.head_dim, splits, splits, w.stream,
+                        nullptr, nullptr, nullptr, use_fast_split_reduce);
                 } else {
                     kernels::k_gqa_attention_nvfp4_w<<<dim3(static_cast<unsigned>(cfg.n_head), static_cast<unsigned>(T)), 256, 0, w.stream>>>(
                         w.q, ck, cv, w.attn_out, w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale);
@@ -5690,7 +5775,8 @@ struct GlimmerEngine::Impl {
                     }
                     kernels::launch_gqa_split_reduce(
                         w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
-                        T, cfg.n_head, cfg.head_dim, splits, splits, w.stream);
+                        T, cfg.n_head, cfg.head_dim, splits, splits, w.stream,
+                        nullptr, nullptr, nullptr, use_fast_split_reduce);
                 } else {
                     kernels::k_gqa_attention_fp16_w<<<dim3(static_cast<unsigned>(cfg.n_head), static_cast<unsigned>(T)), 256, 0, w.stream>>>(
                         w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
@@ -7771,6 +7857,14 @@ struct GlimmerEngine::Impl {
         return paged_batch_active ? batch_prefill_chunk : kMaxChunk;
     }
 
+    int prefill_step_len(int rem, int cap) const noexcept {
+        int chunk = std::min(cap, rem);
+        if (fp8_microchunk >= 64 && chunk > fp8_microchunk) {
+            chunk = (chunk / fp8_microchunk) * fp8_microchunk;
+        }
+        return chunk;
+    }
+
     // ---- Batching Public API Implementations ----
 
     int batch_active_count_impl() const noexcept {
@@ -7852,12 +7946,13 @@ struct GlimmerEngine::Impl {
 
             const bool pen_on = opts.penalties_active();
             const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
-            for (int off = 0; off < n_prompt; off += kMaxChunk) {
-                const int chunk = std::min(kMaxChunk, n_prompt - off);
+            for (int off = 0; off < n_prompt; ) {
+                const int chunk = prefill_step_len(n_prompt - off, kMaxChunk);
                 const bool is_last = (off + chunk == n_prompt);
                 const LogitMode lm = is_last ? (greedy_fast ? LogitMode::LastGreedyArgmax : LogitMode::LastRaw)
                                              : LogitMode::None;
                 forward_target(prompt_ids.data() + off, chunk, off, lm, false);
+                off += chunk;
             }
             st.opts = opts;
             st.rng.seed(opts.seed ? opts.seed : 42ULL);
@@ -8509,8 +8604,8 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
     const bool want_taps = impl_->draft_ready();
     impl_->ensure_kv_mapped(pos0 + T);
     const int chunk_cap = impl_->solo_prefill_chunk_cap();
-    for (int off = 0; off < T; off += chunk_cap) {
-        const int chunk = std::min(chunk_cap, T - off);
+    for (int off = 0; off < T; ) {
+        const int chunk = impl_->prefill_step_len(T - off, chunk_cap);
         impl_->forward_target(token_ids + off, chunk, pos0 + off, LogitMode::None, want_taps);
         if (want_taps) {
             impl_->ingest_draft_taps(chunk, pos0 + off);
@@ -8528,6 +8623,7 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
             }
             if (!on_chunk(off + chunk, T)) return;
         }
+        off += chunk;
     }
     if (pos0 == 0) impl_->kv_corrupted = false;
     impl_->kv_valid_end = pos0 + T;
@@ -8576,8 +8672,8 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
     const bool want_taps = impl_->draft_ready();
     impl_->ensure_kv_mapped(pos0 + T);
     const int chunk_cap = impl_->solo_prefill_chunk_cap();
-    for (int off = 0; off < T; off += chunk_cap) {
-        const int chunk = std::min(chunk_cap, T - off);
+    for (int off = 0; off < T; ) {
+        const int chunk = impl_->prefill_step_len(T - off, chunk_cap);
         impl_->forward_target_embeddings(
             emb_f32 + static_cast<size_t>(off) * static_cast<size_t>(impl_->model.cfg.n_embd),
             chunk, pos0 + off, LogitMode::None, want_taps);
@@ -8597,6 +8693,7 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
             }
             if (!on_chunk(off + chunk, T)) return;
         }
+        off += chunk;
     }
     if (pos0 == 0) impl_->kv_corrupted = false;
     impl_->kv_valid_end = pos0 + T;
@@ -8720,11 +8817,12 @@ bool GlimmerEngine::eval_teacher_forced(
 
     // Position 0: prefill prompt_ids, compute raw softcapped logits on the final prompt token (row L-1).
     const int chunk_cap = impl_->solo_prefill_chunk_cap();
-    for (int off = 0; off < n_prompt; off += chunk_cap) {
-        const int chunk = std::min(chunk_cap, n_prompt - off);
+    for (int off = 0; off < n_prompt; ) {
+        const int chunk = impl_->prefill_step_len(n_prompt - off, chunk_cap);
         const bool is_last = (off + chunk == n_prompt);
         impl_->forward_target(prompt_ids.data() + off, chunk, off,
                               is_last ? LogitMode::LastRaw : LogitMode::None, false);
+        off += chunk;
     }
     record_pos(0);
 
@@ -8855,8 +8953,8 @@ std::vector<int32_t> GlimmerEngine::generate(
     }
     bool prefill_argmax_ready = false;
     int32_t prefill_argmax_tok = 0;
-    for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt; off += chunk_cap) {
-        const int chunk = std::min(chunk_cap, n_prompt - off);
+    for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt; ) {
+        const int chunk = impl_->prefill_step_len(n_prompt - off, chunk_cap);
         const bool is_last = (off + chunk == n_prompt);
         const bool need_taps = use_dflash && (pos + chunk > tap_start_pos);
         if (use_dflash && !need_taps) {
@@ -8906,6 +9004,7 @@ std::vector<int32_t> GlimmerEngine::generate(
                 return {};
             }
         }
+        off += chunk;
     }
     if (cached == 0 && start_pos == 0) impl_->kv_corrupted = false;
 

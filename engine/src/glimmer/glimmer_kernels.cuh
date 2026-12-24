@@ -1480,13 +1480,120 @@ __global__ void __launch_bounds__(128) k_gqa_split_reduce(
     }
 }
 
+__global__ void __launch_bounds__(128) k_gqa_split_reduce_fast(
+    const float* __restrict__ part_o, // [T, n_head, split_stride, head_dim]
+    const float* __restrict__ part_m, // [T, n_head, split_stride]
+    const float* __restrict__ part_l, // [T, n_head, split_stride]
+    float* __restrict__ out,          // [T, n_head, head_dim]
+    int n_head, int head_dim,
+    int n_gpu_splits, int split_stride,
+    const float* __restrict__ ext_o,
+    const float* __restrict__ ext_m,
+    const float* __restrict__ ext_l)
+{
+    const int h   = static_cast<int>(blockIdx.x);
+    const int row = static_cast<int>(blockIdx.y);
+    const int d   = static_cast<int>(threadIdx.x);
+    const int n_sp = min(n_gpu_splits, 64);
+    const size_t rh = static_cast<size_t>(row) * n_head + h;
+    const size_t base = rh * static_cast<size_t>(split_stride);
+    const bool has_ext = (ext_o != nullptr && ext_m != nullptr && ext_l != nullptr);
+
+    __shared__ float sl[64], sw[64], s_wmax[2], s_mx, s_wext, s_inv_denom;
+    float ms = -INFINITY;
+    float ls = 0.0f;
+    bool valid = false;
+    if (d < n_sp) {
+        ms = part_m[base + d];
+        ls = part_l[base + d];
+        sl[d] = ls;
+        valid = (ms > -INFINITY && !isnan(ms) && ls > 0.0f);
+    }
+
+    // Parallel warp max over splits 0..63 (strictly bit-identical to serial fmaxf).
+    if (d < 64) {
+        float wmax = valid ? ms : -INFINITY;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            wmax = fmaxf(wmax, __shfl_xor_sync(0xffffffffu, wmax, off));
+        }
+        if ((d & 31) == 0) s_wmax[d >> 5] = wmax;
+    }
+    __syncthreads();
+
+    if (d == 0) {
+        float mx = fmaxf(s_wmax[0], s_wmax[1]);
+        if (has_ext) {
+            const float me = ext_m[rh];
+            const float le = ext_l[rh];
+            if (me > -INFINITY && !isnan(me) && le > 0.0f) {
+                mx = fmaxf(mx, me);
+            }
+        }
+        s_mx = mx;
+    }
+    __syncthreads();
+
+    // Compute all split expf(ms - mx) weights in parallel (up to 64 threads vs 64 serial SFU calls).
+    const float mx = s_mx;
+    if (d < n_sp) {
+        sw[d] = (mx > -INFINITY && valid) ? expf(ms - mx) : 0.0f;
+    }
+    __syncthreads();
+
+    // Preserve exact serial fmaf accumulation order (and NaN propagation on ext_l) for 0-ULP parity.
+    if (d == 0) {
+        float denom = 0.0f;
+        for (int s = 0; s < n_sp; ++s) {
+            denom = fmaf(sl[s], sw[s], denom);
+        }
+        float me = -INFINITY;
+        float le = 0.0f;
+        bool ext_valid = false;
+        if (has_ext) {
+            me = ext_m[rh];
+            le = ext_l[rh];
+            if (me > -INFINITY && !isnan(me) && le > 0.0f) {
+                ext_valid = true;
+            }
+        }
+        const float w_ext = (ext_valid && mx > -INFINITY) ? expf(me - mx) : 0.0f;
+        s_wext = w_ext;
+        denom = fmaf(le, w_ext, denom);
+        s_inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    }
+    __syncthreads();
+
+    if (d < head_dim) {
+        float v = 0.0f;
+        for (int s = 0; s < n_sp; ++s) {
+            const float ws = sw[s];
+            if (ws != 0.0f) {
+                v = fmaf(part_o[(base + s) * head_dim + d], ws, v);
+            }
+        }
+        const float w_ext = s_wext;
+        if (w_ext != 0.0f) {
+            v = fmaf(ext_o[rh * head_dim + d], w_ext, v);
+        }
+        out[rh * head_dim + d] = v * s_inv_denom;
+    }
+}
+
 inline void launch_gqa_split_reduce(
     const float* part_o, const float* part_m, const float* part_l,
     float* out, int T, int n_head, int head_dim,
     int n_gpu_splits, int split_stride, cudaStream_t stream,
-    const float* ext_o = nullptr, const float* ext_m = nullptr, const float* ext_l = nullptr) {
+    const float* ext_o = nullptr, const float* ext_m = nullptr, const float* ext_l = nullptr,
+    bool fast_reduce = false) {
     if (T <= 0 || n_head <= 0 || head_dim <= 0) return;
     const int sp_stride = (split_stride > 0) ? split_stride : n_gpu_splits;
+    if (fast_reduce) {
+        k_gqa_split_reduce_fast<<<dim3(static_cast<unsigned>(n_head), static_cast<unsigned>(T)), 128, 0, stream>>>(
+            part_o, part_m, part_l, out, n_head, head_dim,
+            n_gpu_splits, sp_stride, ext_o, ext_m, ext_l);
+        return;
+    }
     k_gqa_split_reduce<<<dim3(static_cast<unsigned>(n_head), static_cast<unsigned>(T)), 128, 0, stream>>>(
         part_o, part_m, part_l, out, n_head, head_dim,
         n_gpu_splits, sp_stride, ext_o, ext_m, ext_l);
