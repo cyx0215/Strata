@@ -151,3 +151,33 @@ V0.5 实测验收（与线上完全一致的开关组合）：
 1. **我们自研的全部算子与 M1 机制（`M1`、`LDG`、`Q8_MAGIC`、`VMM`）在同 chunk 下与官方 0.1.91 严格 0.000000 逐位等价**。
 2. **之前线上看到的精度漂移（`KLD=0.0245, max|dLogit|=3.64`）100% 来自 `--prefill-chunk 512`**（官方原版开 `c512` 也会产生完全一样的漂移，源于 Ada SM89 FP8 预填充按整个 chunk 共享激活缩放系数）。
 3. **线上最优无损配置调整**：将 [coder393-192k-v04.json](build/v04_live/coder393-192k-v04.json) 改为 **`chunk=256`（默认）+ `--draft-swap-ctx 32768` + `RT=4` + `WIDE=0` + `LDG=1` + `Q8_MAGIC=1`**，实现与官方 0.1.91 **`KLD = 0.000000`、`max|dLogit| = 0.00000`、连 `temp=0.6` 采样都 256/256 逐 Token 一致**，同时完整保留 192K 极速（128K 预填充 ~107s / 生成 ~47–52 tok/s，短/中上下文 ~114–184 tok/s）。
+
+
+---
+
+## v0.2.41（Engine 0.1.93）合并与 V0.6 + `Q2_K_all` 终极无损部署（2026-12-24 收官）
+
+### 1. 上游升级与合并（Commit `1633cb6d`）
+- `E:\model-lab\strata-glimmer` 已备份至 `backups\pre-0.2.41-20261224\` 并升至官方最新 **Control `0.1.93`（v0.2.41 Web UI）+ Engine `0.1.93`**。
+- 源码分支 `codex/strata-custom` 已合并上游 `v0.2.41`（含 `b52af08e` Windows WDDM 弹性 VMM 加固），与官方 `0.1.93` 同机实测：`swa_wrap_2400`、`modeb_35k`、`reload_code` 全部 `mean_KLD = 0.000000`、`max|dLogit| = 0.00000`。
+
+### 2. V0.6 零误差算子优化（Commit `6d788fdc`，全部 opt-in + Cleanroom 全绿）
+- **`GLIMMER_FP8_MICROCHUNK=256`**（配合 `--prefill-chunk 512`）：每 256 行独立算 `d_amax_u32[g]` / `d_act_scale[g]`，只复用 L2 内的 `16 MiB W_fp8` 权重面板；非 256 倍数尾块通过 `prefill_step_len()` 自动对齐拆块。真机 Top-64 体检（`300` 尾块、`2.4K`、`35K`）全部 **`mean_KLD=0.000000`、`max|dLogit|=0.00000`、`GEN exact=True`**；35K 预填充 **+18.2%**（`1,425 → 1,684 tok/s`），128K 预填充 **+11.2%**（`107.4s → 96.6s`）。
+- **`GLIMMER_FAST_SPLIT_REDUCE=1`**：0-ULP Warp 并行求 max + 64 线程并行 `expf` 归约。
+- **`GLIMMER_SWA_SPLITS_T1=32`**：修复 `T=1` 39 层 SWA 仅发 16 CTAs（50/66 SM 空转），128K Decode 128/128 逐字一致，每轮省 `0.35 ms`。
+- **SAM 192K 修复**：`max_ctx > 135168` 时自动调用 `suffix.set_max_tokens(max_ctx)`。
+
+### 3. 轻量草稿 `Q2_K_all` 破墙突破（`836.7 MiB`，省 `664.8 MiB` 显存）
+- 使用 `build/v03/quant_dflash.cpp`（Cleanroom L2-refined `Q2_K`）将 `DFlash-2 Q4_K_M`（`1,501.5 MiB`）重压为 `dflash-Muse-Glimmer-1.5-30B-Coder393-Assistant-Q2_K.gguf`（`836.7 MiB`），原版 `Q4_K_M` 完整保留未动。
+- **线上最终黄金配置**（`build/v04_live/coder393-192k-v04.json`）：`--ctx 196608 --kv q8_0 --draft-swap-ctx 102400 --prefill-chunk 512` + `GLIMMER_FP8_MICROCHUNK=256` + `GLIMMER_FAST_SPLIT_REDUCE=1` + `GLIMMER_SWA_SPLITS_T1=32` + `GLIMMER_DRAFT_RELOAD_CTX=94208` + `RT=4 / WIDE=0 / LDG=1 / Q8_MAGIC=1`。
+
+### 4. 全程端到端实测总览（RTX 4070 Ti SUPER 16GB，严格 0-KLD 无损）
+
+| 上下文 | 官方原版基线（0.1.91/0.1.93） | 最终上线版（V0.6 + `Q2_K_all`） | 提升倍数 |
+|---|---|---|---|
+| **启动显存** | `14.54 GiB`（仅 6/13 KV 在显存） | **`13.45 GiB`**（**13/13 全显存 KV**） | 净省 **`1.09 GiB`** |
+| **短代码 / 2.4K Decode** | `51–59 tok/s` | **`168–180 tok/s`**（256/256 逐字一致） | **2.8× – 3.5×** |
+| **64K Prefill / Decode** | — | **`1,582 tok/s (41s)` / `80–322 tok/s`**（草稿常驻） | 突破物理带宽墙 |
+| **96K Prefill / Decode** | `~10 tok/s` | **`1,464 tok/s (67s)` / `77.2 tok/s`**（草稿常驻） | **~7–8×**（破 52.5 tok/s 墙） |
+| **128K Prefill / Decode** | `178 tok/s (~12 min)` / `7.98 tok/s` | **`1,359 tok/s (96.4s)` / `40.2–47.4 tok/s`**（5.1ms 换出） | **Prefill 7.6× / Decode 5–6×** |
+| **180K 稳定可用性** | 不可用 / 极慢 | **13/13 全显存 KV 稳定跑通** | 192K 真正可用 |
