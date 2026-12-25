@@ -49,6 +49,14 @@
 | **S6 `Q8_MAGIC` 全 4 字节穷举校验** | `67,108,864 / 67,108,864`（100.000000%） | SM89 GPU 实测零 ULP 差异 |
 | **10 题高难编程 A/B vs `llama.cpp b13638`** | 双方均为 **`8 / 10`**（未截断题 **`8 / 8 = 100%`**） | 同 `Q3_LynnStyle`、`xhigh`、`min_p=0.05`、`max_tokens=12288`：Strata V0.6 @ 256K 均速 **`85.3 tok/s`**；`llama.cpp` @ 32K 均速 `64.0 tok/s`（192K `-ngl 50` 仅 `14.6 tok/s`） |
 
+### 2.3 生成效果展示：纯 SVG 鹈鹕骑自行车（单发原始输出）
+
+![鹈鹕骑自行车 SVG 动画预览](examples/muse-16gb-256k/showcase/pelican-preview.png)
+
+- **在线动态预览**：[点击打开交互式动画（htmlpreview）](https://htmlpreview.github.io/?https://github.com/cyx0215/Strata/blob/muse-16gb-256k/examples/muse-16gb-256k/showcase/pelican-riding-bicycle.html)
+- **原始单文件 HTML（未人工修改）**：[`examples/muse-16gb-256k/showcase/pelican-riding-bicycle.html`](examples/muse-16gb-256k/showcase/pelican-riding-bicycle.html)（552 行，纯离线 HTML/SVG/CSS/JS，含两段骨骼 IK 脚踏联动、`requestAnimationFrame`、速度滑杆、车铃互动与空格暂停/播放）
+- **生成来源**：由 `Muse-Glimmer-1.5-30B-Coder393-EfficientThink-Q3_LynnStyle` 在本分支 Strata V0.6（`256K` 上下文 + `Q2_K` 草稿 + Web UI `xhigh (512)`）上**单发直出**（连续 3 组独立种子 **3/3 成功**，生成速度 `86.3–95.7 tok/s`）。
+
 ---
 
 ## 3. 核心优化与 opt-in 开关速查

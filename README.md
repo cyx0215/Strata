@@ -6,6 +6,7 @@
 >
 > - **Guides / 使用指南**：[**简体中文指南 (`MUSE_16GB_GUIDE.zh-CN.md`)**](MUSE_16GB_GUIDE.zh-CN.md) · [**English Guide (`MUSE_16GB_GUIDE.md`)**](MUSE_16GB_GUIDE.md)
 > - **Templates & Tool / 配置模板与量化工具**：[`examples/muse-16gb-256k/`](examples/muse-16gb-256k/)
+> - **Showcase / 生成效果展示**：[Pelican SVG HTML (`examples/muse-16gb-256k/showcase/pelican-riding-bicycle.html`)](examples/muse-16gb-256k/showcase/pelican-riding-bicycle.html) · [**Online Preview / 在线动态预览**](https://htmlpreview.github.io/?https://github.com/cyx0215/Strata/blob/muse-16gb-256k/examples/muse-16gb-256k/showcase/pelican-riding-bicycle.html)
 > - **Engineering Log / 完整实验日志**：[`HANDOFF.md`](HANDOFF.md) · Upstream Web UI fix: [PR #11573](https://github.com/Niko1221/Strata/pull/11573)
 
 ---

@@ -49,6 +49,14 @@ Fixed test setup:
 | **S6 `Q8_MAGIC` full 4-byte exhaustive check** | `67,108,864 / 67,108,864` (100.000000%) | Verified on SM89 GPU with 0 ULP difference |
 | **10-problem hard coding A/B vs `llama.cpp b13638`** | Both **`8 / 10`** (`8 / 8 = 100%` non-truncated) | Same `Q3_LynnStyle`, `xhigh`, `min_p=0.05`, `max_tokens=12288`: Strata V0.6 @ 256K averaged **`85.3 tok/s`** vs `llama.cpp` `64.0 tok/s` @ 32K (`14.6 tok/s` @ 192K `-ngl 50`) |
 
+### 2.3 Output Showcase: Pure SVG Pelican Riding a Bicycle (Single-Shot Raw Output)
+
+![Pelican Riding a Bicycle SVG animation preview](examples/muse-16gb-256k/showcase/pelican-preview.png)
+
+- **Live interactive preview**: [Open animated preview via htmlpreview](https://htmlpreview.github.io/?https://github.com/cyx0215/Strata/blob/muse-16gb-256k/examples/muse-16gb-256k/showcase/pelican-riding-bicycle.html)
+- **Raw standalone HTML (unmodified)**: [`examples/muse-16gb-256k/showcase/pelican-riding-bicycle.html`](examples/muse-16gb-256k/showcase/pelican-riding-bicycle.html) (552 lines, pure offline HTML/SVG/CSS/JS with 2-segment leg IK, `requestAnimationFrame`, speed slider, clickable bell, and Spacebar pause/resume)
+- **Provenance**: Generated in a single shot (no hand editing) by `Muse-Glimmer-1.5-30B-Coder393-EfficientThink-Q3_LynnStyle` on Strata V0.6 (`256K` context + `Q2_K` draft + Web UI `xhigh (512)`); **3/3 consecutive independent seeds succeeded** at `86.3–95.7 tok/s`.
+
 ---
 
 ## 3. Core Optimizations & Opt-In Flags
