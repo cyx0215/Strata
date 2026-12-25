@@ -1,0 +1,58 @@
+{
+  "model_name": "glimmer-coder393",
+  "host": "127.0.0.1",
+  "port": 8097,
+  "family": "glimmer",
+  "arch": "muse-glimmer",
+  "drafting": "off",
+  "reasoning_effort": "xhigh",
+  "answer_room": false,
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 64,
+    "min_p": 0.05
+  },
+  "parallel": 1,
+  "offline": true,
+  "tokenizer": "<PATH_TO_STRATA_TOKENIZER_DIR>",
+  "lib_dirs": [
+    "<PATH_TO_CUDA13_DLL_OR_ENGINE_DIR>"
+  ],
+  "cwd": "<PATH_TO_CUDA13_DLL_OR_ENGINE_DIR>",
+  "exe": "<PATH_TO_BUILT_STRATA_GLIMMER_EXE>",
+  "log": "<PATH_TO_SERVER_ENGINE_LOG>",
+  "glimmer_draft": "<PATH_TO_DFLASH2_Q4_K_M_GGUF>",
+  "args": [
+    "--model",
+    "<PATH_TO_MUSE_GLIMMER_MODEL_GGUF>",
+    "--ctx",
+    "262144",
+    "--parallel",
+    "1",
+    "--kv",
+    "q8_0",
+    "--draft",
+    "<PATH_TO_DFLASH2_Q4_K_M_GGUF>",
+    "--draft-swap-ctx",
+    "32768",
+    "--prefill-chunk",
+    "512",
+    "--mmproj",
+    "<PATH_TO_MMPROJ_BF16_GGUF>",
+    "--vision-mode",
+    "cpu"
+  ],
+  "env": {
+    "GLIMMER_DRAFT_RELOAD_CTX": "28672",
+    "GLIMMER_FP8_MICROCHUNK": "256",
+    "GLIMMER_FAST_SPLIT_REDUCE": "1",
+    "GLIMMER_SWA_SPLITS_T1": "8",
+    "GLIMMER_KV_LDG": "1",
+    "GLIMMER_Q8_MAGIC": "1",
+    "GLIMMER_SPLITK_ROWTILE": "4",
+    "GLIMMER_WIDE_SPLITK": "0",
+    "GLIMMER_ADAPTIVE_DRAFT": "0",
+    "GLIMMER_WDDM_RESERVE_FIX": "0"
+  }
+}

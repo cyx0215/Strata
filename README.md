@@ -1,3 +1,15 @@
+> **Muse-Glimmer 1.5 30B · 16 GB / 256K Community Fork (`muse-16gb-256k`)**
+>
+> This branch is based on [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (`v0.2.41` / Engine `0.1.93`) and adds **opt-in CUDA optimizations** for running **Muse-Glimmer 1.5 30B** at up to **256K context (13/13 full-VRAM `Q8_0` global KV) + 0-VRAM CPU Vision** on **16 GB NVIDIA GPUs (Ada / SM89+)**, with strict `0.000000` KLD lossless parity vs upstream.
+>
+> 本分支基于 [`Niko1221/Strata`](https://github.com/Niko1221/Strata)（`v0.2.41` / Engine `0.1.93`），新增面向 **16 GB NVIDIA 显卡（Ada / SM89+，尤其 Windows WDDM）** 的 **Muse-Glimmer 1.5 30B** 专项 opt-in 优化：实现 **256K 上下文 13/13 全显存 `Q8_0` 全局 KV + 0 额外显存 CPU Vision**，与上游原版保持严格 `0.000000` KLD 无损一致。
+>
+> - **Guides / 使用指南**：[**简体中文指南 (`MUSE_16GB_GUIDE.zh-CN.md`)**](MUSE_16GB_GUIDE.zh-CN.md) · [**English Guide (`MUSE_16GB_GUIDE.md`)**](MUSE_16GB_GUIDE.md)
+> - **Templates & Tool / 配置模板与量化工具**：[`examples/muse-16gb-256k/`](examples/muse-16gb-256k/)
+> - **Engineering Log / 完整实验日志**：[`HANDOFF.md`](HANDOFF.md) · Upstream Web UI fix: [PR #11573](https://github.com/Niko1221/Strata/pull/11573)
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
