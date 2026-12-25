@@ -69,7 +69,7 @@ Fixed test setup:
 
 ### 2.3 Output Showcase: Pure SVG Pelican Riding a Bicycle (Single-Shot Raw Output)
 
-![Pelican Riding a Bicycle SVG animation preview](examples/muse-16gb-256k/showcase/pelican-preview.png)
+![Pelican Riding a Bicycle SVG animation preview](examples/muse-16gb-256k/showcase/pelican-preview.gif)
 
 - **Live interactive preview**: [Open animated preview via htmlpreview](https://htmlpreview.github.io/?https://github.com/cyx0215/Strata/blob/muse-16gb-256k/examples/muse-16gb-256k/showcase/pelican-riding-bicycle.html)
 - **Raw standalone HTML (unmodified)**: [`examples/muse-16gb-256k/showcase/pelican-riding-bicycle.html`](examples/muse-16gb-256k/showcase/pelican-riding-bicycle.html) (552 lines, pure offline HTML/SVG/CSS/JS with 2-segment leg IK, `requestAnimationFrame`, speed slider, clickable bell, and Spacebar pause/resume)

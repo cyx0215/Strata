@@ -69,7 +69,7 @@
 
 ### 2.3 生成效果展示：纯 SVG 鹈鹕骑自行车（单发原始输出）
 
-![鹈鹕骑自行车 SVG 动画预览](examples/muse-16gb-256k/showcase/pelican-preview.png)
+![鹈鹕骑自行车 SVG 动画预览](examples/muse-16gb-256k/showcase/pelican-preview.gif)
 
 - **在线动态预览**：[点击打开交互式动画（htmlpreview）](https://htmlpreview.github.io/?https://github.com/cyx0215/Strata/blob/muse-16gb-256k/examples/muse-16gb-256k/showcase/pelican-riding-bicycle.html)
 - **原始单文件 HTML（未人工修改）**：[`examples/muse-16gb-256k/showcase/pelican-riding-bicycle.html`](examples/muse-16gb-256k/showcase/pelican-riding-bicycle.html)（552 行，纯离线 HTML/SVG/CSS/JS，含两段骨骼 IK 脚踏联动、`requestAnimationFrame`、速度滑杆、车铃互动与空格暂停/播放）
