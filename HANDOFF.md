@@ -213,4 +213,16 @@ V0.5 实测验收（与线上完全一致的开关组合）：
   - **Prefill**：**`1,103.4 tok/s`**
   - **无 SAM 真实纯 Decode (`T=1`)**：**`33.07 tok/s`**（比优化前 128K 的 `7.98 tok/s` 仍快 **4.14×**）
   - **长距召回**：首句精确命中 `AMBER-QUARTZ-7492`（`PASS_NEEDLE: True`，0 NaN）。
-- **线上部署**：`build/v04_live/coder393-192k-v04.json` 已升级至 **256K 上下文 + 0-VRAM CPU Vision + 严格 0-KLD (`GLIMMER_SWA_SPLITS_T1=8`) + `"answer_room": false`**，监听 `http://127.0.0.1:8097`。
+- **线上部署**：`build/v04_live/coder393-192k-v04.json` 已升级至 **256K 上下文 + 0-VRAM CPU Vision + 严格 0-KLD (`GLIMMER_SWA_SPLITS_T1=8`) + `"answer_room": false` + `llama.cpp` 同款默认采样 (`temperature=1.0, top_p=0.95, top_k=64, min_p=0.05`)**，监听 `http://127.0.0.1:8097`。
+
+### 4. `llama.cpp b13638` vs `Strata V0.6` 跨引擎对账、Web UI `xhigh` 修复与 10 题硬核编程盲测（2026-12-25 阶段性收官）
+- **定位并修复 Strata Web UI 隐性降档 bug（[terminal/serve/web/app.js](terminal/serve/web/app.js)）**：
+  - 原版 `app.js` 未适配 `health.family === "muse"`，隐藏了 `Max` 按钮并对所有网页请求硬编码发送 `"reasoning_effort": "high"`（`Reasoning strength: 256`），覆盖了服务端配置中的 `"xhigh"`（`Reasoning strength: 512`），导致网页版实测思考强度砍半。
+  - 修复后 `muse` 默认显示并选中 `Max`（发送 `"xhigh"` / `512`），同步部署至 `E:\model-lab\strata-glimmer\engines\control\serve\web\app.js`（原版备份 `app.js.bak-pre-muse-xhigh`）。
+- **跨引擎底层数值与采样验证（`Q3_LynnStyle.gguf`，含 104 张 `IQ3_S` 张量）**：
+  - **`llama.cpp b13638` vs `Strata 官方 / V0.6`（`temp=0`）**：`swa_2500`（4,844 tok）Top-1 **48/48 (100%)** 且贪心 48/48 逐字一致；`fib_short` **47/48 (97.9%)**；`pelican_zh` 前 44/44 一致；`V0.6` 与官方 Strata 逐位一致。
+  - **官方 Strata `T=1 无草稿` vs `T=16 带草稿`**：贪心 `128/128` 逐字一致；N=300 非贪心采样（`T=1.0, top_p=0.95, top_k=64, min_p=0.05`）8 步分布 `TVD=0.0313, p=0.4303`（严格无损）。
+- **10 道高难度算法/工程编程题同口径 A/B 盲测**（[bench_coding_ab.py](build/v03/bench_coding_ab.py)，同 `Q3_LynnStyle`、`xhigh`、`min_p=0.05`、`max_tokens=12288`）：
+  - **Strata V0.6 (`:8097`, 256K 上下文 + `Q2_K` 草稿)**：**`8 / 10`**（未触顶题目 **`8 / 8 = 100%`** 一次通过），`79,044` tok，耗时 `15.4 min`，均速 **`85.3 tok/s`**；
+  - **`llama.cpp b13638` (`:8096`, 32K 全 GPU + `Q4_K_M` 草稿)**：**`8 / 10`**（未触顶题目 **`8 / 8 = 100%`** 一次通过），`75,492` tok，耗时 `19.7 min`，均速 **`64.0 tok/s`**（192K `-ngl 50` 模式下仅 `14.6 tok/s`）。
+- **修复后 3 组独立种子鹈鹕 SVG 动画验收**：**3 / 3（100%）** 全部生成 JS 两段骨骼 IK + `requestAnimationFrame` + 420–552 行精绘动画，单发耗时 `3.7–5.4 min`（`86.3–95.7 tok/s`）。
