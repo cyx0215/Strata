@@ -16,6 +16,24 @@
 - **实测环境**：NVIDIA GeForce RTX 4070 Ti SUPER 16 GB（SM89）、32 GB 系统内存、Intel Core i5-14600KF、Windows 11（WDDM）、驱动 621.47、CUDA 13.0.88、MSVC 19.41。
 - **适用范围**：推荐 **16 GB 及以上 NVIDIA GPU（SM89+ Ada 架构收益最大）**，Windows WDDM 下改善最明显；默认路径与上游完全一致，所有引擎优化均需显式开启。
 
+### 1.2 测试模型与下载地址
+
+本指南全部实测与 [2.3 节鹈鹕 SVG 展示](#23-生成效果展示纯-svg-鹈鹕骑自行车单发原始输出) 使用的是社区后训练模型 **`Muse-Glimmer-1.5-30B-Coder393-EfficientThink`**（Apache-2.0，基于 [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)）：
+
+- **Hugging Face**：[`nerkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink`](https://huggingface.co/nerkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink)（`GGUF/` 目录）
+- **ModelScope（魔搭社区）**：[`Merkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink`](https://modelscope.cn/models/Merkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink)（`GGUF/` 目录）
+
+| 用途 | `GGUF/` 目录下的精确文件名 | 大小 |
+| --- | --- | ---: |
+| 主模型（3-bit 混合量化） | `Muse-Glimmer-1.5-30B-Coder393-EfficientThink-Q3_LynnStyle.gguf` | `12.87 GiB` (`3.964 bpw`) |
+| DFlash-2 草稿（方案 A 直接用 / 方案 B 转换输入） | `dflash-Muse-Glimmer-1.5-30B-Coder393-Assistant-Q4_K_M.gguf` | `1.53 GiB` |
+| 视觉投影（`--vision-mode cpu`，0 额外显存） | `mmproj-Muse-Glimmer-1.5-30B-Coder393-EfficientThink-BF16.gguf` | `3.59 GiB` |
+
+> **通用性说明**：本分支全部引擎算子与显存优化面向整个 **Muse-Glimmer 1.5 30B** 架构系列（不局限于 `Coder393`），同样兼容以下官方与社区 GGUF 权重：
+> - [`ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)（Strata 官方推荐：`IQ2_XS` / `IQ2_S` / `IQ3_XXS` / `IQ3_S`）
+> - [`unsloth/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)
+> - [`meta-models/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)
+
 ---
 
 ## 2. 实测性能与质量对比
@@ -146,4 +164,7 @@ strata runtime start --profile muse-256k --wait 180
   - 实测仅覆盖 Windows 11 + RTX 4070 Ti SUPER（SM89）；Linux 与其他 SM 架构（`86` / `120` 等）尚未在本分支真机验证。
   - 当前未提供预编译二进制与派生权重文件，请按第 4 节自行编译与转换。
 - **Cleanroom 校验**：`python tools/check_no_ggml.py --sources` 与 `python tools/check_no_mmq.py` 均通过（`0 problem(s)`，zero `ggml`/`llama.cpp`/`MMQ`/`MITNC-1.0`）。
-- **致谢与上游**：基于 [`Niko1221/Strata`](https://github.com/Niko1221/Strata)（MIT 许可证）；Web UI `xhigh (512)` 修复已提交上游 [PR #11573](https://github.com/Niko1221/Strata/pull/11573)。完整 V0.1–V0.6 研发与审计过程见 [`HANDOFF.md`](HANDOFF.md)。
+- **致谢与上游**：
+  - 推理框架基于 [`Niko1221/Strata`](https://github.com/Niko1221/Strata)（MIT 许可证）；Web UI `xhigh (512)` 修复已提交上游 [PR #11573](https://github.com/Niko1221/Strata/pull/11573)。
+  - 实测底座模型为 [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)（Apache-2.0），`Coder393-EfficientThink` 后训练与 `Q3_LynnStyle` 量化来自 [`nerkyor`](https://huggingface.co/nerkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink) / [`Merkyor`](https://modelscope.cn/models/Merkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink)。
+  - 完整 V0.1–V0.6 研发与审计过程见 [`HANDOFF.md`](HANDOFF.md)。

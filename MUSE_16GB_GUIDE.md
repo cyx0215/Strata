@@ -16,6 +16,24 @@ This branch (`muse-16gb-256k`) is based on [`Niko1221/Strata`](https://github.co
 - **Measured hardware**: NVIDIA GeForce RTX 4070 Ti SUPER 16 GB (SM89), 32 GB RAM, Intel Core i5-14600KF, Windows 11 (WDDM), driver 621.47, CUDA 13.0.88, MSVC 19.41.
 - **Target audience**: 16 GB+ NVIDIA GPUs (biggest gains on Ada SM89+ and Windows WDDM). All engine optimizations are **opt-in**; omitting the flags preserves upstream default behavior.
 
+### 1.2 Models Used & Download Links
+
+All benchmarks and the [Section 2.3 Pelican SVG showcase](#23-output-showcase-pure-svg-pelican-riding-a-bicycle-single-shot-raw-output) in this guide use the community post-trained model **`Muse-Glimmer-1.5-30B-Coder393-EfficientThink`** (Apache-2.0, based on [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)):
+
+- **Hugging Face**: [`nerkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink`](https://huggingface.co/nerkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink) (`GGUF/` folder)
+- **ModelScope**: [`Merkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink`](https://modelscope.cn/models/Merkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink) (`GGUF/` folder)
+
+| Role | Exact Filename under `GGUF/` | Size |
+| --- | --- | ---: |
+| Main model (3-bit mixed quant) | `Muse-Glimmer-1.5-30B-Coder393-EfficientThink-Q3_LynnStyle.gguf` | `12.87 GiB` (`3.964 bpw`) |
+| DFlash-2 draft (Option A directly / Option B input) | `dflash-Muse-Glimmer-1.5-30B-Coder393-Assistant-Q4_K_M.gguf` | `1.53 GiB` |
+| Vision projector (`--vision-mode cpu`, 0 extra VRAM) | `mmproj-Muse-Glimmer-1.5-30B-Coder393-EfficientThink-BF16.gguf` | `3.59 GiB` |
+
+> **Broader compatibility**: All engine kernels and VRAM optimizations on this branch target the **Muse-Glimmer 1.5 30B** architecture family as a whole (not just `Coder393`), so they also work with official and community GGUFs:
+> - [`ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) (Strata's default recommendation: `IQ2_XS` / `IQ2_S` / `IQ3_XXS` / `IQ3_S`)
+> - [`unsloth/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)
+> - [`meta-models/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)
+
 ---
 
 ## 2. Measured Benchmarks & Quality Audit
@@ -143,4 +161,7 @@ Three practical tips:
   - Hardware-verified on Windows 11 + RTX 4070 Ti SUPER (SM89) only; Linux and other SM architectures (`86` / `120`) have not been hardware-verified on this branch.
   - No prebuilt binaries or derivative weight files are distributed; build and convert locally using Step 4.
 - **Cleanroom**: `python tools/check_no_ggml.py --sources` and `python tools/check_no_mmq.py` both pass (`0 problem(s)`, zero `ggml`/`llama.cpp`/`MMQ`/`MITNC-1.0`).
-- **Attribution**: Built on [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (MIT license). The Web UI `xhigh (512)` fix is submitted upstream as [PR #11573](https://github.com/Niko1221/Strata/pull/11573). Full chronological engineering and audit notes are in [`HANDOFF.md`](HANDOFF.md).
+- **Attribution**:
+  - Engine based on [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (MIT license). The Web UI `xhigh (512)` fix is submitted upstream as [PR #11573](https://github.com/Niko1221/Strata/pull/11573).
+  - Base model [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (Apache-2.0); `Coder393-EfficientThink` post-training and `Q3_LynnStyle` quant by [`nerkyor`](https://huggingface.co/nerkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink) / [`Merkyor`](https://modelscope.cn/models/Merkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink).
+  - Full chronological engineering and audit notes are in [`HANDOFF.md`](HANDOFF.md).
