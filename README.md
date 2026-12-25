@@ -10,6 +10,17 @@
 > - **Showcase / 生成效果展示**：[Pelican SVG HTML (`examples/muse-16gb-256k/showcase/pelican-riding-bicycle.html`)](examples/muse-16gb-256k/showcase/pelican-riding-bicycle.html) · [**Online Preview / 在线动态预览**](https://htmlpreview.github.io/?https://github.com/cyx0215/Strata/blob/muse-16gb-256k/examples/muse-16gb-256k/showcase/pelican-riding-bicycle.html)
 > - **Engineering Log / 完整实验日志**：[`HANDOFF.md`](HANDOFF.md) · Upstream Web UI fix: [PR #11573](https://github.com/Niko1221/Strata/pull/11573)
 
+<p align="center">
+  <a href="https://htmlpreview.github.io/?https://github.com/cyx0215/Strata/blob/muse-16gb-256k/examples/muse-16gb-256k/showcase/pelican-riding-bicycle.html">
+    <img src="examples/muse-16gb-256k/showcase/pelican-preview.png" alt="Pelican Riding a Bicycle - Muse-Glimmer 1.5 30B single-shot SVG demo" width="760">
+  </a>
+  <br>
+  <sub>
+    Single-shot raw SVG output (no hand editing) on RTX 4070 Ti SUPER 16 GB @ 256K <code>xhigh (512)</code> · <code>86.3–95.7 tok/s</code> — click image for live animation (<a href="examples/muse-16gb-256k/showcase/pelican-riding-bicycle.html">raw HTML</a>)<br>
+    RTX 4070 Ti SUPER 16 GB（256K / <code>xhigh 512</code> / <code>86.3–95.7 tok/s</code>）单发直出纯 SVG 原始结果，点击图片打开在线动态预览（<a href="examples/muse-16gb-256k/showcase/pelican-riding-bicycle.html">查看源码</a>）
+  </sub>
+</p>
+
 ---
 
 <p align="center">
