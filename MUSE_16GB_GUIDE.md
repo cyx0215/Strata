@@ -150,7 +150,7 @@ Default endpoints once running:
 Three practical tips:
 1. **Attach CPU Vision (`--mmproj ... --vision-mode cpu`)**: measured at **0 extra bytes of VRAM**, preventing coding harnesses from having attached screenshots silently replaced with `[image omitted: this server has no image encoder]`.
 2. **Set `"answer_room": false`**: the server default (`true`) caps reasoning tokens to `6144` when `max_tokens=8192`; disabling it prevents premature reasoning truncation.
-3. **Recommended sampling**: `temperature=1.0, top_p=0.95, top_k=64, min_p=0.05`, `reasoning_effort="xhigh"` (aligned with the `llama.cpp` benchmark).
+3. **Recommended sampling**: `temperature=1.0, top_p=0.95, top_k=64, min_p=0.05`, `reasoning_effort="xhigh"` (aligned with the `llama.cpp` benchmark; the Web UI keeps the existing `high` default and sends `xhigh (512)` when you select `Max` in the Settings drawer).
 
 ---
 

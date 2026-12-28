@@ -153,7 +153,7 @@ strata runtime start --profile muse-256k --wait 180
 三个实用避坑建议：
 1. **挂上 CPU Vision（`--mmproj ... --vision-mode cpu`）**：实测 **0 字节额外显存**，避免 Coding Harness 传入截图时被服务端静默替换为 `[image omitted: this server has no image encoder]`。
 2. **设置 `"answer_room": false`**：服务端默认 `answer_room: true` 会在 `max_tokens=8192` 时把思考上限硬切到 `6144`，关闭可避免长思考被截断。
-3. **推荐采样参数**：`temperature=1.0, top_p=0.95, top_k=64, min_p=0.05`，`reasoning_effort="xhigh"`（与 `llama.cpp` 基准对齐）。
+3. **推荐采样参数**：`temperature=1.0, top_p=0.95, top_k=64, min_p=0.05`，`reasoning_effort="xhigh"`（与 `llama.cpp` 基准对齐；Web UI 默认保留原有 `high`，在设置抽屉中手动选择 `Max` 即可发送 `xhigh (512)`）。
 
 ---
 
